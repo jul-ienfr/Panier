@@ -323,6 +323,28 @@ def read_shopping_items(path: Path) -> list[ShoppingItem]:
     return [ShoppingItem.model_validate(item) for item in data.get("items", [])]
 
 
+def resolve_recipe_arg(value: str, data_dir: Path) -> Recipe:
+    """Résout un chemin de recette ou un nom du fichier recipes.yaml.
+
+    L'UI Argos ne peut pas écrire un fichier par recette : elle envoie le nom
+    (« Chili sin carne »). Sans cette résolution, le nom était traité comme un
+    chemin et échouait en FileNotFoundError.
+    """
+    path = Path(value)
+    if path.exists():
+        return load_recipe_file(path)
+    recipes = load_recipes(data_dir)
+    needle = value.strip().lower()
+    exact = [r for r in recipes if r.name.lower() == needle]
+    if exact:
+        return exact[0]
+    partial = [r for r in recipes if needle and needle in r.name.lower()]
+    if len(partial) == 1:
+        return partial[0]
+    names = ", ".join(r.name for r in (partial or recipes)[:6])
+    raise typer.BadParameter(f"recette « {value} » introuvable. Disponibles : {names}")
+
+
 def read_shopping_items_arg(value: str) -> list[ShoppingItem]:
     """Charge une liste de courses depuis un fichier YAML ou une liste inline.
 
@@ -3959,7 +3981,7 @@ def pantry_consume(
 
 @shopping_app.command("from-recipe")
 def shopping_from_recipe(
-    recipe: Annotated[Path, typer.Argument(help="YAML recette: {name, ingredients}")],
+    recipe: Annotated[str, typer.Argument(help="YAML recette ou nom d'une recette du foyer")],
     data_dir: Annotated[Path, typer.Option("--data-dir")] = DEFAULT_DATA_DIR,
     output_format: OutputFormat = "text",
     prices: Annotated[Path | None, typer.Option("--prices", help="YAML: offers: [...]")] = None,
@@ -3973,7 +3995,9 @@ def shopping_from_recipe(
     max_stores: Annotated[int, typer.Option("--max-stores", min=1)] = 2,
     compare_by: Annotated[str, typer.Option("--compare-by")] = "price",
 ) -> None:
-    items = subtract_pantry(recipe_items(load_recipe_file(recipe)), load_pantry(data_dir))
+    items = subtract_pantry(
+        recipe_items(resolve_recipe_arg(recipe, data_dir)), load_pantry(data_dir)
+    )
     if normalize_output_format(output_format) == "json":
         payload: dict = {
             "items": [{"name": i.name, "quantity": i.quantity, "unit": i.unit} for i in items]
