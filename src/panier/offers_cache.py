@@ -163,3 +163,60 @@ def list_cache_entries(data_dir: Path) -> list[OffersCacheEntry]:
         if entry is not None:
             entries.append(entry)
     return entries
+
+
+def collect_fresh_offers(
+    data_dir: Path,
+    *,
+    include_stale: bool = False,
+    max_age_hours: float | None = None,
+    now: datetime | None = None,
+) -> tuple[list[dict], dict[str, dict], int]:
+    """Offres du cache, chacune avec son âge, en respectant le TTL de son entrée.
+
+    Le cache agrégé (`price_cache.yaml`) aplatit les offres et perd
+    `collected_at` : un prix de 32 jours y ressemble à un prix de 2 heures. On
+    repart donc des entrées (`cache/offers/*.yaml`), seules porteuses de la date.
+
+    Retourne (offres, résumé par magasin, nombre d'offres écartées car périmées).
+    Une offre périmée n'est incluse que si `include_stale=True`.
+    """
+    directory = offers_cache_dir(data_dir)
+    reference = now or datetime.now(UTC)
+    offers: list[dict] = []
+    stores: dict[str, dict] = {}
+    excluded = 0
+    if not directory.exists():
+        return offers, stores, excluded
+
+    for path in sorted(directory.glob("*.yaml")):
+        entry = load_cached_entry(path)
+        if entry is None:
+            continue
+        age_seconds = entry_age_seconds(entry, now=reference)
+        stale = entry_is_stale(entry, now=reference, ttl_hours_override=max_age_hours)
+        age_h = None if age_seconds == float("inf") else round(age_seconds / 3600, 2)
+        summary = {
+            "collected_at": entry.collected_at,
+            "age_h": age_h,
+            "ttl_hours": entry.ttl_hours,
+            "stale": stale,
+            "offers": len(entry.offers),
+        }
+        known = stores.get(entry.store)
+        # Plusieurs entrées par magasin (listes d'articles différentes) : on garde
+        # la plus fraîche pour le résumé.
+        known_age = None if known is None else known["age_h"]
+        fresher = age_h is not None and (known_age is None or age_h < known_age)
+        if known is None or fresher:
+            stores[entry.store] = summary
+        for offer in entry.offers:
+            if stale and not include_stale:
+                excluded += 1
+                continue
+            payload = offer.model_dump(mode="json")
+            payload["collected_at"] = entry.collected_at
+            payload["age_h"] = age_h
+            payload["stale"] = stale
+            offers.append(payload)
+    return offers, stores, excluded

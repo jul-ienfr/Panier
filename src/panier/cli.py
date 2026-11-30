@@ -118,6 +118,7 @@ from panier.nutrition import BalanceScore, score_recipe_balance
 from panier.offers_cache import (
     OffersCacheEntry,
     cache_report_line,
+    collect_fresh_offers,
     entry_age_seconds,
     load_cached_entry,
     offers_cache_dir,
@@ -2523,15 +2524,35 @@ def brand_show(
 def cache_show(
     data_dir: Annotated[Path, typer.Option("--data-dir")] = DEFAULT_DATA_DIR,
     output_format: OutputFormat = "text",
+    include_stale: Annotated[
+        bool, typer.Option("--include-stale", help="Inclure les offres au-delà de leur TTL")
+    ] = False,
+    max_age_hours: Annotated[
+        float | None,
+        typer.Option("--max-age-hours", help="TTL imposé (heures) au lieu de celui de l'entrée"),
+    ] = None,
 ) -> None:
-    cache = load_price_cache(data_dir)
+    """Offres en cache avec leur âge ; les entrées périmées sont écartées.
+
+    Un cache n'a de valeur que s'il est court : au-delà du TTL de l'entrée, le
+    prix n'est plus servi (il reste consultable via `--include-stale`).
+    """
+    offers, stores, excluded = collect_fresh_offers(
+        data_dir, include_stale=include_stale, max_age_hours=max_age_hours
+    )
     if normalize_output_format(output_format) == "json":
-        echo_json({"offers": [o.model_dump(mode="json") for o in cache.offers]})
+        echo_json({"offers": offers, "stores": stores, "excluded_stale": excluded})
         return
-    typer.echo(f"Fichier: {price_cache_path(data_dir)}")
-    typer.echo(f"Offres: {len(cache.offers)}")
-    for offer in cache.offers:
-        typer.echo(f"- {offer.item}: {offer.product} — {offer.store} — {offer.price:.2f} €")
+    typer.echo(f"Offres servies: {len(offers)} (écartées car périmées: {excluded})")
+    for store, info in sorted(stores.items()):
+        state = "PÉRIMÉ" if info["stale"] else "frais"
+        age = info["age_h"]
+        age_txt = "âge inconnu" if age is None else f"{age:.1f} h"
+        typer.echo(f"- {store}: {info['offers']} offres, {age_txt} ({state}, TTL {info['ttl_hours']:.0f} h)")
+    for offer in offers:
+        typer.echo(
+            f"  {offer['item']}: {offer['product']} — {offer['store']} — {offer['price']:.2f} €"
+        )
 
 
 @cache_app.command("import")
