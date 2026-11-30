@@ -45,6 +45,20 @@ from panier.planner import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _pin_leclerc_store_url(monkeypatch):
+    """Fige le drive Leclerc attendu par ces tests (indépendant du défaut prod).
+
+    Le défaut de production pointe le drive le plus proche de 83440
+    (Roquebrune-sur-Argens) ; ces assertions vérifient la construction d'URL,
+    pas la valeur du défaut, donc elles pinent une base stable.
+    """
+    monkeypatch.setenv(
+        "PANIER_LECLERC_STORE_URL",
+        "https://fd2-courses.leclercdrive.fr/magasin-027411-001261-ville-la-grand-annemasse-",
+    )
+
+
 def test_select_meals_excludes_disliked_ingredients() -> None:
     recipes = [
         Recipe(name="ok", ingredients=[{"name": "riz"}]),
@@ -1226,6 +1240,8 @@ print(json.dumps({'tabId': 'default-profile-ok'}))
             "drive",
             "open",
             str(shopping),
+            "--data-dir",
+            str(tmp_path),
             "--browser-command",
             f"python {recorder} {calls}",
         ],
@@ -1439,7 +1455,20 @@ offers:
 
     plan_result = runner.invoke(app, ["drive", "plan", str(shopping), "--drive", "leclerc"])
     pick_result = runner.invoke(
-        app, ["drive", "pick", str(shopping), str(prices), "--compare-by", "unit-price"]
+        app,
+        [
+            "drive",
+            "pick",
+            str(shopping),
+            str(prices),
+            "--compare-by",
+            "unit-price",
+            # `--data-dir` isolé : sinon le foyer actif de la machine filtre les
+            # enseignes et une offre leclerc disparaît quand le profil actif ne
+            # l'active pas.
+            "--data-dir",
+            str(tmp_path),
+        ],
     )
 
     assert plan_result.exit_code == 0
@@ -2832,7 +2861,7 @@ def test_cart_sync_prints_read_only_diff(tmp_path: Path, monkeypatch) -> None:
         encoding="utf-8",
     )
 
-    def fake_status(store, lines, *, profile, browser_command):
+    def fake_status(store, lines, *, profile, browser_command, data_dir=None):
         assert store == "auchan"
         return {
             "url": "https://www.auchan.fr/panier",
@@ -2880,7 +2909,7 @@ def test_cart_sync_cli_flags_blocked_and_ambiguous(tmp_path: Path, monkeypatch) 
         encoding="utf-8",
     )
 
-    def fake_status(store, lines, *, profile, browser_command):
+    def fake_status(store, lines, *, profile, browser_command, data_dir=None):
         return {
             "url": "https://www.auchan.fr/panier",
             "blocked_by": "captcha",

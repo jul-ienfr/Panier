@@ -683,3 +683,110 @@ def test_cli_zone_populates_data_dir_cache(monkeypatch, tmp_path: Path) -> None:
     result2 = RUNNER.invoke(app, args)
     assert result2.exit_code == 0, result2.output
     assert len(calls) == 2
+
+
+def _candidate(
+    name: str,
+    store: str,
+    distance_km: float,
+    *,
+    collectable: bool = True,
+    selected: bool = False,
+    enabled: bool | None = None,
+) -> DriveCandidate:
+    return DriveCandidate(
+        name=name,
+        store=store,
+        address=None,
+        city=None,
+        postal_code=None,
+        latitude=43.6,
+        longitude=6.8,
+        distance_km=distance_km,
+        collectable=collectable,
+        selected=selected,
+        enabled=enabled,
+    )
+
+
+def test_cli_zone_text_dedupes_actives_and_hides_non_collectable(
+    monkeypatch, tmp_path: Path
+) -> None:
+    _household(tmp_path, {"carrefour": True})
+    zone_result = zone.DriveZone(
+        location=GeoPoint(label="83440", latitude=43.59, longitude=6.80),
+        radius_km=20,
+        candidates=[
+            _candidate("Carrefour Market", "carrefour", 1.0, selected=True, enabled=True),
+            _candidate("Carrefour", "carrefour", 2.0, selected=True, enabled=True),
+            _candidate("E.Leclerc espace culturel", "leclerc", 3.0, collectable=False),
+        ],
+        suggested_stores=("carrefour",),
+    )
+    monkeypatch.setattr(cli, "drive_zone", lambda *a, **k: zone_result)
+
+    result = RUNNER.invoke(app, ["drive", "zone", "83440", "--data-dir", str(tmp_path)])
+
+    assert result.exit_code == 0, result.output
+    assert "Actives: carrefour" in result.output
+    assert "Actives: carrefour, carrefour" not in result.output
+    assert "espace culturel" not in result.output
+    assert "--all" in result.output
+
+
+def test_cli_zone_all_shows_non_collectable(monkeypatch, tmp_path: Path) -> None:
+    _household(tmp_path, {"carrefour": True})
+    zone_result = zone.DriveZone(
+        location=GeoPoint(label="83440", latitude=43.59, longitude=6.80),
+        radius_km=20,
+        candidates=[
+            _candidate("Carrefour", "carrefour", 1.0, selected=True, enabled=True),
+            _candidate("E.Leclerc espace culturel", "leclerc", 3.0, collectable=False),
+        ],
+    )
+    monkeypatch.setattr(cli, "drive_zone", lambda *a, **k: zone_result)
+
+    result = RUNNER.invoke(
+        app, ["drive", "zone", "83440", "--all", "--data-dir", str(tmp_path)]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "espace culturel" in result.output
+    assert "--all" not in result.output
+
+
+def test_default_drive_follows_active_household(tmp_path: Path) -> None:
+    _household(tmp_path, {"superu": True, "carrefour": True, "leclerc": False})
+    assert cli._default_drive(tmp_path) == "carrefour"
+
+
+def test_default_drive_falls_back_to_leclerc_without_household(tmp_path: Path) -> None:
+    assert cli._default_drive(tmp_path) == "leclerc"
+
+
+def test_profile_hint_explains_missing_managed_browser_profile(capsys) -> None:
+    cli._echo_profile_hint('HTTP 404: Unknown managed_browser profile "x"', "courses-auchan")
+    err = capsys.readouterr().err
+    assert "courses-auchan" in err
+    assert "/managed/profiles/ensure" in err
+
+
+def test_profile_hint_ignores_unrelated_errors(capsys) -> None:
+    cli._echo_profile_hint("Managed Browser : timeout réseau", "courses")
+    assert capsys.readouterr().err == ""
+
+
+def test_zone_drives_dedupes_repeated_stores(monkeypatch, tmp_path: Path) -> None:
+    _household(tmp_path, {"carrefour": True})
+    zone_result = zone.DriveZone(
+        location=GeoPoint(label="83440", latitude=43.59, longitude=6.80),
+        radius_km=20,
+        candidates=[
+            _candidate("Carrefour Contact", "carrefour", 1.0),
+            _candidate("Carrefour Market", "carrefour", 2.0),
+            _candidate("Super U", "superu", 3.0),
+        ],
+    )
+    monkeypatch.setattr(cli, "drive_zone", lambda *a, **k: zone_result)
+
+    assert cli._drives_for_zone(tmp_path, "83440", 20) == ["carrefour"]

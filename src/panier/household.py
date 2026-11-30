@@ -9,6 +9,7 @@ profil continuent d'utiliser le profile.yaml historique (zéro rupture).
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 
@@ -33,6 +34,22 @@ class HouseholdProfile(BaseModel):
     name: str
     display_name: str | None = None
     geo_zone: str | None = None
+    # Rayon de recherche autour de `geo_zone` (None = défaut global 20 km).
+    geo_radius_km: float | None = None
+    # Comptes drive du foyer : enseigne -> profil Managed Browser porteur de la
+    # session (cookies + identifiants). Permet plusieurs identités distinctes
+    # (plusieurs personnes, ou plusieurs comptes pour la même personne) sans
+    # qu'elles partagent jamais une session navigateur.
+    drive_accounts: dict[str, str] = Field(default_factory=dict)
+    # Minimum de commande par enseigne (€). Un drive qui exige 30 € n'est pas
+    # « comparable » à 3 € de courses : la comparaison doit le signaler.
+    store_min_order_eur: dict[str, float] = Field(default_factory=dict)
+    # URL du magasin/drive par enseigne. Une ancre magasin absente ne fait pas
+    # échouer la collecte : elle la vide (Auchan sans magasin choisi rend 30
+    # cartes « outOfStock », 0 bouton « Ajouter », aucun prix). Le magasin est
+    # donc une donnée de PROFIL, pas une constante du code : Julien change de
+    # zone, le profil suit.
+    store_urls: dict[str, str] = Field(default_factory=dict)
     stores: dict[str, bool] = Field(default_factory=dict)
     servings_per_meal: int | None = None
     budget_max_eur: float | None = None
@@ -71,6 +88,60 @@ class HouseholdProfile(BaseModel):
             raise ValueError("seuil d'économie en pourcentage > 100")
         return value
 
+    @field_validator("geo_radius_km")
+    @classmethod
+    def validate_geo_radius(cls, value: float | None) -> float | None:
+        if value is None:
+            return None
+        if value <= 0 or value > 100:
+            raise ValueError("rayon de zone hors bornes (0 < rayon <= 100 km)")
+        return float(value)
+
+    @field_validator("drive_accounts", mode="before")
+    @classmethod
+    def normalize_drive_accounts(cls, value: object) -> dict[str, str]:
+        if not isinstance(value, dict):
+            return {}
+        accounts: dict[str, str] = {}
+        for store, mb_profile in value.items():
+            key = store_key(store)
+            name = str(mb_profile or "").strip()
+            if key and name:
+                accounts[key] = name
+        return accounts
+
+    @field_validator("store_min_order_eur", mode="before")
+    @classmethod
+    def normalize_store_min_orders(cls, value: object) -> dict[str, float]:
+        if not isinstance(value, dict):
+            return {}
+        minimums: dict[str, float] = {}
+        for store, amount in value.items():
+            key = store_key(store)
+            try:
+                parsed = float(str(amount).replace(",", "."))
+            except (TypeError, ValueError):
+                continue
+            if key and parsed >= 0:
+                minimums[key] = parsed
+        return minimums
+
+    @field_validator("store_urls", mode="before")
+    @classmethod
+    def normalize_store_urls(cls, value: object) -> dict[str, str]:
+        if not isinstance(value, dict):
+            return {}
+        urls: dict[str, str] = {}
+        for store, url in value.items():
+            key = store_key(store)
+            cleaned = str(url or "").strip().rstrip("/")
+            if not key or not cleaned:
+                continue
+            if not cleaned.startswith(("http://", "https://")):
+                raise ValueError(f"URL de magasin invalide pour {key}: {cleaned!r}")
+            urls[key] = cleaned
+        return urls
+
     @field_validator("stores", mode="before")
     @classmethod
     def normalize_stores(cls, value: object) -> dict[str, bool]:
@@ -82,6 +153,18 @@ class HouseholdProfile(BaseModel):
             if str(store).strip()
         }
 
+    def drive_profile_for(self, store: str) -> str | None:
+        """Profil Managed Browser porteur de la session pour cette enseigne."""
+        return self.drive_accounts.get(store_key(store))
+
+    def min_order_for(self, store: str) -> float | None:
+        """Minimum de commande exigé par cette enseigne, si connu."""
+        return self.store_min_order_eur.get(store_key(store))
+
+    def store_url_for(self, store: str) -> str | None:
+        """URL du magasin/drive déclarée par ce profil pour cette enseigne."""
+        return self.store_urls.get(store_key(store))
+
     def enabled_stores(self) -> set[str]:
         """Stores explicitement activés."""
         return {store for store, enabled in self.stores.items() if enabled}
@@ -89,6 +172,11 @@ class HouseholdProfile(BaseModel):
     def disabled_stores(self) -> set[str]:
         """Stores explicitement désactivés."""
         return {store for store, enabled in self.stores.items() if not enabled}
+
+
+def store_key(store: str) -> str:
+    """Clé canonique d'enseigne : « Super U » et « superu » désignent la même."""
+    return normalize_name(str(store)).replace(" ", "")
 
 
 def slugify(name: str) -> str:
@@ -118,9 +206,7 @@ def list_households(data_dir: Path) -> list[str]:
     if not directory.exists():
         return []
     return sorted(
-        path.stem
-        for path in directory.glob("*.yaml")
-        if path.name != ACTIVE_HOUSEHOLD_FILENAME
+        path.stem for path in directory.glob("*.yaml") if path.name != ACTIVE_HOUSEHOLD_FILENAME
     )
 
 
@@ -164,6 +250,76 @@ def save_household(data_dir: Path, household: HouseholdProfile) -> Path:
         encoding="utf-8",
     )
     return path
+
+
+LEGACY_COURSES_PROFILE = "courses"
+
+# Variable d'environnement portant l'URL magasin d'une enseigne. Sert de pont
+# entre le profil et les fonctions de collecte qui n'ont pas accès au foyer.
+STORE_URL_ENV_VARS: dict[str, str] = {
+    "auchan": "PANIER_AUCHAN_STORE_URL",
+    "carrefour": "PANIER_CARREFOUR_STORE_URL",
+    "intermarche": "PANIER_INTERMARCHE_STORE_URL",
+    "leclerc": "PANIER_LECLERC_STORE_URL",
+    "superu": "PANIER_SUPERU_STORE_URL",
+}
+
+
+def apply_store_urls_to_environ(
+    household: HouseholdProfile | None, environ: dict[str, str] | None = None
+) -> list[str]:
+    """Expose les URL magasin du profil via les variables d'environnement.
+
+    Précédence : variable d'environnement réelle > `store_urls` du profil >
+    défaut codé dans `drive.py`. Un `setdefault` garantit que l'env explicite
+    (ex. l'override posé dans l'env de l'addon Argos) garde la main.
+
+    Retourne les enseignes effectivement ancrées, pour l'affichage et les tests.
+    """
+    target = os.environ if environ is None else environ
+    if household is None:
+        return []
+    applied: list[str] = []
+    for store, url in sorted(household.store_urls.items()):
+        var = STORE_URL_ENV_VARS.get(store_key(store))
+        if not var or not url:
+            continue
+        if str(target.get(var, "")).strip():
+            continue
+        target[var] = url
+        applied.append(store_key(store))
+    return applied
+
+
+def legacy_drive_profile(store: str) -> str:
+    """Convention historique : `courses` pour Leclerc, `courses-<drive>` sinon."""
+    normalized = normalize_name(store)
+    if not normalized or normalized == "leclerc":
+        return LEGACY_COURSES_PROFILE
+    return f"{LEGACY_COURSES_PROFILE}-{normalized}"
+
+
+def resolve_drive_profile(
+    household: HouseholdProfile | None, store: str, explicit: str | None = None
+) -> str:
+    """Profil Managed Browser à utiliser pour une enseigne.
+
+    Ordre de priorité : `--profile` explicite, puis le compte déclaré dans le
+    foyer (`drive_accounts`), puis la convention historique. Chaque compte a sa
+    propre session : deux foyers ne partagent jamais le même profil.
+    """
+    from_account = household.drive_profile_for(store) if household is not None else None
+    explicit_clean = (explicit or "").strip() or None
+    # Un `--profile` qui vaut simplement la convention historique n'est pas un
+    # choix utilisateur : c'est le défaut du CLI. Le compte du foyer prime alors,
+    # sinon changer de foyer n'aurait aucun effet sur la session utilisée.
+    if explicit_clean and from_account and explicit_clean == legacy_drive_profile(store):
+        return from_account
+    if explicit_clean:
+        return explicit_clean
+    if from_account:
+        return from_account
+    return legacy_drive_profile(store)
 
 
 def resolve_profile_file(data_dir: Path) -> Path:

@@ -4,6 +4,7 @@ import os
 import re
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import Any
 from urllib.parse import quote_plus, urljoin
 
 from panier.catalog import DEFAULT_SYNONYMS, ProductCatalog, ResolutionStatus, resolve_item
@@ -156,22 +157,56 @@ def canonical_drive_name(drive_name: str) -> str:
     return _DRIVE_ALIASES.get(normalized, normalized)
 
 
-def drive_store_url_for_profile(profile: str | None, drive_name: str) -> str | None:
-    """URL magasin imposée par le profil navigateur (centralisation profil→magasin).
+STORE_URL_ENV_VARS = {
+    "auchan": "PANIER_AUCHAN_STORE_URL",
+    "carrefour": "PANIER_CARREFOUR_STORE_URL",
+    "intermarche": "PANIER_INTERMARCHE_STORE_URL",
+    "leclerc": LECLERC_STORE_URL_ENV_VAR,
+    "superu": SUPERU_STORE_URL_ENV_VAR,
+}
 
-    - profile == "courses-superu" ou drive canonique "superu" →
-      superu_store_base_url() (défaut Roujan, surchargeable via
-      PANIER_SUPERU_STORE_URL) ;
-    - drive canonique "leclerc" → leclerc_store_base_url() ;
-    - sinon None (aucun contexte magasin requis).
+# Enseignes dont l'URL de recherche porte déjà le magasin : pas de navigation
+# de contexte préalable (Leclerc : `fd<N>-courses…/magasin-<id>/recherche.aspx`).
+_STORES_WITH_STORE_IN_SEARCH_URL = frozenset({"leclerc"})
+
+_BUILTIN_STORE_URLS = {
+    "leclerc": DEFAULT_LECLERC_STORE_URL,
+    "superu": DEFAULT_SUPERU_STORE_URL,
+}
+
+
+def store_base_url(store: str, environ: dict[str, str] | None = None) -> str | None:
+    """URL magasin d'une enseigne : env (`PANIER_<STORE>_STORE_URL`) sinon défaut.
+
+    Rien pour Carrefour/Auchan/Intermarché en dur : sans URL déclarée sur le
+    profil, aucune ancre magasin n'existe et leur catalogue rend des cartes sans
+    prix. Mieux vaut le dire (`None`) que fabriquer une ancre fausse.
     """
-    if (profile or "").strip().lower() == "courses-superu" or canonical_drive_name(
-        drive_name
-    ) == "superu":
-        return superu_store_base_url()
-    if canonical_drive_name(drive_name) == "leclerc":
-        return leclerc_store_base_url()
+    normalized = canonical_drive_name(store)
+    values = os.environ if environ is None else environ
+    var = STORE_URL_ENV_VARS.get(normalized)
+    raw = str(values.get(var, "")).strip() if var else ""
+    url = raw or _BUILTIN_STORE_URLS.get(normalized, "")
+    return url.rstrip("/") if url else None
+
+
+def drive_store_url_for_profile(
+    profile: str | None, drive_name: str, environ: dict[str, str] | None = None
+) -> str | None:
+    """URL magasin à visiter avant la recherche pour poser le contexte.
+
+    Le profil Managed Browser ne suffit pas : Courses U et Auchan exigent un
+    magasin explicitement sélectionné, sinon le catalogue rend des cartes sans
+    prix (Auchan : `outOfStock` partout, 0 bouton « Ajouter »). L'URL vient du
+    profil (`store_urls`, ponté en env par le CLI) ou du défaut de `drive.py`.
+    """
+    normalized = canonical_drive_name(drive_name)
+    profile_key = (profile or "").strip().lower()
+    for store in (normalized, profile_key.removeprefix("courses-")):
+        if store in STORE_URL_ENV_VARS:
+            return store_base_url(store, environ)
     return None
+
 
 _PRODUCT_EXTRACTION_JS = r"""
 (async () => {
@@ -258,7 +293,8 @@ _PRODUCT_EXTRACTION_JS = r"""
   const promoLabelText = (node) => {
     const prioritized = [
       '.sticker-promo__text', '.product-discount-label',
-      '.product-promotion-banner', '[class*=promo i]', '[class*=discount i]',
+      '.product-promotion-banner', '[data-testid*=promotion i]',
+      '[data-testid*=promo i]', '[class*=promo i]', '[class*=discount i]',
       '[class*=remise i]', '[class*=reduction i]', '[class*=prix-choc i]'
     ];
     /* Super U affiche « Afficher le prix 3,46 € /pers » dans un bloc qui
@@ -406,29 +442,91 @@ def open_drive_searches(
     return results
 
 
+def _pdp_price_js(product_url: str) -> str:
+    """Prix lu sur la fiche produit (Carrefour) quand le tarif n'est pas en grille.
+
+    La grille `/s?q=` sert des cartes sans prix dans le HTML ; la fiche
+    `/p/<slug>` expose `"price"` en JSON-LD. On ne récupère QUE le prix, pas de
+    contexte magasin — le tarif reste le prix national en ligne.
+    """
+    import json as _json
+
+    target = _json.dumps(product_url)
+    return (
+        "(async () => {\n"
+        f"  const url = {target};\n"
+        "  try {\n"
+        "    const r = await fetch(url, {credentials: 'include'});\n"
+        "    const html = await r.text();\n"
+        '    const m = html.match(/"(?:price|priceValue)"\\s*:\\s*"?([0-9]+(?:[.,][0-9]+)?)/);\n'
+        "    return {price: m ? parseFloat(m[1].replace(',', '.')) : null, status: r.status};\n"
+        "  } catch (e) { return {price: null, error: String(e)}; }\n"
+        "})()"
+    )
+
+
+def _enrich_missing_prices(
+    browser: ManagedBrowserClient, items: list[dict[str, object]], max_items: int = 10
+) -> None:
+    """Complète les prix absents en lisant la fiche produit (best-effort)."""
+    pending = [it for it in items if it.get("price") in (None, "") and it.get("url")][:max_items]
+    for item in pending:
+        try:
+            payload = _browser_value(browser.console_eval(_pdp_price_js(str(item["url"]))).data)
+        except Exception:
+            continue
+        price = payload.get("price") if isinstance(payload, dict) else None
+        if isinstance(price, (int, float)) and price > 0:
+            item["price"] = float(price)
+
+
 def _extract_items_with_retry(
-    browser: ManagedBrowserClient, url: str, tab_id: str | None
+    browser: Any, url: str, tab_id: str | None
 ) -> list[dict[str, object]]:
     """Extraction avec replis : DataDome peut servir une page vide au premier
     hit, et les catalogues hydratent tard. Un résultat VIDE n'est pas une
-    erreur pour page.evaluate : on relit, puis on re-navigue une fois."""
+    erreur pour page.evaluate : on relit, puis on re-navigue une fois.
+
+    Une session morte (« No session found ») DOIT être rattrapée ici : sans
+    ça, le premier `console_eval` lève et toute la collecte du drive avorte
+    alors qu'une navigation fraîche rouvre la session. Mesuré sur Super U :
+    mêmes commandes, succès/échec alternés selon l'état de la session.
+    """
     import time
 
     items: list[dict[str, object]] = []
+
+    def reopen() -> None:
+        """Navigation fraîche : rouvre la session et périme l'ancien tab_id."""
+        nonlocal tab_id
+        tab_id = None
+        try:
+            result = browser.navigate(url)
+        except ManagedBrowserError:
+            return
+        tab_id = _browser_tab_id(result.data)
+
     for attempt in range(3):
-        if attempt == 1:
+        payload: object = None
+        try:
+            payload = _browser_value(
+                browser.console_eval(_PRODUCT_EXTRACTION_JS, tab_id=tab_id).data
+            )
+        except ManagedBrowserError:
+            reopen()
             time.sleep(3.0)
-        if attempt == 2:
-            try:
-                browser.navigate(url)
-                time.sleep(3.0)
-            except ManagedBrowserError:
-                pass
-        payload = _browser_value(browser.console_eval(_PRODUCT_EXTRACTION_JS, tab_id=tab_id).data)
         raw_items = payload.get("items", []) if isinstance(payload, dict) else []
         items = [raw for raw in raw_items if isinstance(raw, dict)]
         if items:
             break
+        if attempt == 1:
+            time.sleep(3.0)
+            continue
+        if attempt == 2:
+            reopen()
+            time.sleep(3.0)
+    if items and any(it.get("price") in (None, "") for it in items):
+        _enrich_missing_prices(browser, items)
     return items
 
 
@@ -449,7 +547,28 @@ def _dedupe_offers(offers: list[StoreOffer]) -> list[StoreOffer]:
     Un même produit peut apparaître deux fois, une carte portant le badge promo
     et l'autre non (parent/enfant, variantes de gabarit) : on garde alors la
     version qui porte l'information promo, sinon on perd l'offre.
+
+    Un nœud enfant qui ne contient que « 0,02 €/Unité » est lu comme un prix
+    produit (Intermarché : mouchoirs à 1,36 € → fausse offre à 0,02 €). Quand la
+    même fiche expose un vrai prix produit supérieur au prix unitaire, les
+    entrées « prix == prix unitaire » sont écartées.
     """
+    by_title: dict[str, list[StoreOffer]] = {}
+    for offer in offers:
+        by_title.setdefault(fold_name(offer.product), []).append(offer)
+    unit_price_only: set[int] = set()
+    for group in by_title.values():
+        has_product_price = any(
+            offer.unit_price is not None and offer.price > float(offer.unit_price) + 0.005
+            for offer in group
+        )
+        if not has_product_price:
+            continue
+        for offer in group:
+            if offer.unit_price is not None and abs(offer.price - float(offer.unit_price)) <= 0.005:
+                unit_price_only.add(id(offer))
+    offers = [offer for offer in offers if id(offer) not in unit_price_only]
+
     index_by_key: dict[str, int] = {}
     unique: list[StoreOffer] = []
     for offer in offers:
@@ -482,18 +601,22 @@ def collect_drive_offers(
             entry.query,
             tri=_leclerc_sort_for_item(entry.item) if normalized_drive == "leclerc" else None,
         )
-        if normalized_drive == "superu":
-            # Courses U exige un contexte magasin : poser le magasin imposé par
-            # le profil (défaut Roujan, surchargeable via
-            # PANIER_SUPERU_STORE_URL) avant la recherche globale /recherche?q=.
-            store_url = drive_store_url_for_profile(
-                getattr(browser, "profile", None), drive_name
-            )
-            if store_url:
-                try:
-                    browser.navigate(store_url)
-                except ManagedBrowserError:
-                    pass
+        # Contexte magasin AVANT la recherche, pour les enseignes dont l'URL de
+        # recherche ne porte pas le magasin : Courses U et Auchan ne rendent
+        # aucun prix sans magasin sélectionné (aucune erreur, juste des cartes
+        # vides) — le silence est le pire des symptômes. Leclerc est exclu :
+        # son URL de recherche contient déjà `magasin-<id>`, une navigation
+        # supplémentaire ne ferait que du bruit.
+        store_url = (
+            None
+            if normalized_drive in _STORES_WITH_STORE_IN_SEARCH_URL
+            else drive_store_url_for_profile(getattr(browser, "profile", None), drive_name)
+        )
+        if store_url:
+            try:
+                browser.navigate(store_url)
+            except ManagedBrowserError:
+                pass
         browser_result = browser.navigate(url)
         search = BrowserSearchResult(entry=entry, url=url, browser_result=browser_result)
         tab_id = _browser_tab_id(browser_result.data)
@@ -615,9 +738,13 @@ def _maybe_jev_reorder(item: ShoppingItem, ranked: list[OfferScore]) -> list[Off
         if not (price_close and score_close):
             return ranked
         summaries = [
-            {"product": s.offer.product, "price": float(s.offer.price),
-             "unit_price": s.offer.unit_price, "score": round(s.score, 3),
-             "reason": s.reason}
+            {
+                "product": s.offer.product,
+                "price": float(s.offer.price),
+                "unit_price": s.offer.unit_price,
+                "score": round(s.score, 3),
+                "reason": s.reason,
+            }
             for s in ranked[:4]
         ]
         out = jev_advice.advise_best_offer(item.name, summaries)
@@ -827,9 +954,7 @@ _VERBAL_PRICE_RE = re.compile(
 _CENTS_AFTER_SYMBOL_RE = re.compile(r"(\d+)\s*(?:€|eur)\s*(\d{2})(?!\d)", re.IGNORECASE)
 # Nombre monétaire : chiffres, espaces (milliers Carrefour « 1 234 ») et un
 # séparateur éventuellement entouré d'espaces (« 3  ,59  € »).
-_MONEY_AMOUNT_RE = re.compile(
-    r"(\d+(?:[\s.\u00a0\u202f]\d{3})*(?:\s*[.,]\s*\d{1,2})?|\d+)"
-)
+_MONEY_AMOUNT_RE = re.compile(r"(\d+(?:[\s.\u00a0\u202f]\d{3})*(?:\s*[.,]\s*\d{1,2})?|\d+)")
 
 
 def _decimal_from_amount(fragment: str) -> float | None:

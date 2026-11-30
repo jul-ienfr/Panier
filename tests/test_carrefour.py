@@ -163,7 +163,7 @@ def test_run_cart_flow_live_uses_carrefour_specific_expression(monkeypatch) -> N
     value = cli.cart_flow_value(result)
     assert len(value["inserted"]) == 1
     assert expressions
-    assert "product-card" in expressions[0]
+    assert "Ajouter le produit" in expressions[0]
     assert "Supprimer" not in expressions[0]
     assert "Riz basmati Carrefour" in expressions[0]
     assert "before-live-cart-carrefour" in calls[0]
@@ -226,8 +226,9 @@ def test_run_cart_remove_flow_live_uses_carrefour_expression(monkeypatch) -> Non
     value = cli.cart_flow_value(result)
     assert len(value["removed"]) == 1
     assert expressions
-    assert "cart-item" in expressions[0]
-    assert "Ajouter" not in expressions[0]
+    # Le retrait Carrefour passe par le drawer : ouverture puis retrait de ligne.
+    assert "basket-panel__drawer" in expressions[0]
+    assert any("supprimer" in expression.lower() for expression in expressions[1:])
     assert "before-live-cart-carrefour-remove" in calls[0]
 
 

@@ -43,6 +43,7 @@ DEFAULT_RADIUS_KM = 20.0
 MAX_RADIUS_KM = 100.0
 DEFAULT_TIMEOUT_S = 30.0
 OVERPASS_TIMEOUT_S = 60.0
+OVERPASS_TIMEOUT_ENV_VAR = "PANIER_OVERPASS_TIMEOUT_S"
 USER_AGENT = "panier-cli/0.1 (drive discovery)"
 ZONE_CACHE_SUBDIR = Path("cache") / "zone"
 ZONE_CACHE_TTL_HOURS = 168.0
@@ -429,6 +430,24 @@ def _overpass_query(latitude: float, longitude: float, radius_km: float) -> str:
     )
 
 
+def _overpass_timeout(environ: dict[str, str] | None) -> float:
+    """Timeout par miroir Overpass : ``PANIER_OVERPASS_TIMEOUT_S`` sinon 60 s.
+
+    Un miroir saturé bloque jusqu'au timeout avant de passer au suivant : sans
+    borne basse la recherche de zone peut dépasser deux minutes à froid.
+    """
+    values = os.environ if environ is None else environ
+    raw = values.get(OVERPASS_TIMEOUT_ENV_VAR, "").strip()
+    if raw:
+        try:
+            parsed = float(raw.replace(",", "."))
+        except ValueError:
+            return OVERPASS_TIMEOUT_S
+        if parsed > 0:
+            return parsed
+    return OVERPASS_TIMEOUT_S
+
+
 def _overpass_mirrors(environ: dict[str, str] | None) -> tuple[str, ...]:
     """Miroirs à essayer : URL imposée par l'env, sinon les miroirs publics."""
     values = os.environ if environ is None else environ
@@ -489,7 +508,9 @@ def _discover_drives_remote(
     errors: list[str] = []
     for mirror in _overpass_mirrors(environ):
         try:
-            payload = _get_json(mirror, environ=environ, data=body, timeout=OVERPASS_TIMEOUT_S)
+            payload = _get_json(
+                mirror, environ=environ, data=body, timeout=_overpass_timeout(environ)
+            )
             break
         except ZoneError as exc:
             errors.append(str(exc))

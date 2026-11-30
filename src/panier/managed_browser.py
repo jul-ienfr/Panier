@@ -141,7 +141,12 @@ class ManagedBrowserClient:
 
     def status(self) -> BrowserCommandResult:
         if self.command is None and getattr(self, "_sdk", None) is not None:
-            data = self._sdk.profile_status(self.profile)
+            try:
+                data = self._sdk.profile_status(self.profile)
+            except ManagedBrowserError:
+                raise
+            except Exception as exc:
+                raise self._translate(exc) from None
             return BrowserCommandResult(action="profile", data=data)
         return self._run(["profile", "status"])
 
@@ -194,6 +199,11 @@ class ManagedBrowserClient:
                     data=self._sdk.console_eval(self.profile, self.site, expression, tab_id=tab_id),
                 )
             return self._run(args)
+        except Exception as exc:
+            # Toute exception SDK non typée (ContractViolation, HTTPError…) est
+            # traduite : sans ça un profil sans session remonte un traceback
+            # illisible au lieu d'une erreur opérateur.
+            raise self._translate(exc) from None
 
     def snapshot(self) -> BrowserCommandResult:
         if self.command is None and getattr(self, "_sdk", None) is not None:
@@ -215,7 +225,10 @@ class ManagedBrowserClient:
         if self.command is None and getattr(self, "_sdk", None) is not None:
             try:
                 data = self._sdk.flow_run(
-                    self.profile, flow, site=self.site, params=params,
+                    self.profile,
+                    flow,
+                    site=self.site,
+                    params=params,
                     allow_llm_repair=allow_llm_repair,
                 )
             except Exception as exc:
@@ -252,9 +265,15 @@ class ManagedBrowserClient:
         if self.command is None and getattr(self, "_sdk", None) is not None:
             try:
                 data = self._sdk.agent_run(
-                    self.profile, goal, url=url, site=self.site,
-                    max_steps=max_steps, dry_run=dry_run,
-                    confirm_irreversible=True, expected=expected, timeout_s=timeout_s,
+                    self.profile,
+                    goal,
+                    url=url,
+                    site=self.site,
+                    max_steps=max_steps,
+                    dry_run=dry_run,
+                    confirm_irreversible=True,
+                    expected=expected,
+                    timeout_s=timeout_s,
                 )
             except Exception as exc:
                 raise self._translate(exc) from None

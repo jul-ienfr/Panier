@@ -319,8 +319,14 @@ def compare_from_history(
     max_stores: int = 2,
     compare_by: str = "price",
     include_disabled: bool = False,
+    store_min_order_eur: dict[str, float] | None = None,
 ) -> dict[str, Any]:
-    """Compare une liste sur les prix collectés des drives retenus."""
+    """Compare une liste sur les prix collectés des drives retenus.
+
+    `store_min_order_eur` (foyer) porte les minimums de commande connus par
+    enseigne : un drive à 30 € de minimum n'est pas comparable à 3 € de courses,
+    la comparaison le signale au lieu de faire croire à une égalité.
+    """
     offers, missing_by_store, seen_stores = collect_offers(
         data_dir,
         items,
@@ -329,9 +335,12 @@ def compare_from_history(
         include_disabled=include_disabled,
     )
     if not offers:
+        items_arg = ",".join(item.name for item in items)
+        store_arg = seen_stores[0] if len(seen_stores) == 1 else "<enseigne>"
         raise DriveBasketError(
-            "aucune offre connue pour ces articles : lancez une collecte drive "
-            "(panier drive collect) sur les enseignes sélectionnées"
+            "aucune offre connue pour ces articles sur la fenêtre "
+            f"{since or '90d'} : lancez d'abord une collecte, ex. "
+            f'`panier drive collect --items "{items_arg}" --drive {store_arg}`'
         )
     resolved_compare: CompareBy = (
         "unit_price" if normalize_name(compare_by) == "unit-price" else "price"
@@ -408,5 +417,31 @@ def compare_from_history(
         "compare_by": resolved_compare,
         "since": since,
         "error": error,
+        "min_orders": _min_order_report(offers, store_min_order_eur or {}),
     }
     return payload
+
+
+def _min_order_report(
+    offers: list[StoreOffer], minimums: dict[str, float]
+) -> dict[str, dict[str, Any]]:
+    """Pour chaque enseigne comparée : minimum connu et si le panier l'atteint."""
+    if not minimums:
+        return {}
+    totals: dict[str, float] = {}
+    for offer in offers:
+        key = normalize_name(offer.store)
+        totals[key] = round(totals.get(key, 0.0) + float(offer.price or 0.0), 2)
+    report: dict[str, dict[str, Any]] = {}
+    for store in sorted(set(totals) | set(minimums)):
+        key = normalize_name(store)
+        minimum = minimums.get(key)
+        basket = totals.get(key)
+        if minimum is None:
+            continue
+        report[key] = {
+            "min_order_eur": minimum,
+            "known_basket_eur": basket,
+            "shortfall_eur": (None if basket is None else round(max(0.0, minimum - basket), 2)),
+        }
+    return report

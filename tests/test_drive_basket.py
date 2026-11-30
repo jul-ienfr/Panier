@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
+import panier.cli as cli
 from panier.cli import app
 from panier.drive_basket import (
     DriveBasketError,
@@ -101,8 +102,12 @@ def test_compare_rejects_when_all_stores_disabled(tmp_path: Path) -> None:
 
 def test_compare_reports_missing_when_history_empty(tmp_path: Path) -> None:
     _household(tmp_path, {"leclerc": True})
-    with pytest.raises(DriveBasketError, match="aucune offre connue"):
+    with pytest.raises(DriveBasketError) as excinfo:
         compare_from_history(tmp_path, parse_items(["riz"]))
+    message = str(excinfo.value)
+    assert "aucune offre connue" in message
+    # L'erreur donne la commande exacte pour sortir du démarrage à froid.
+    assert 'panier drive collect --items "riz" --drive leclerc' in message
 
 
 def test_compare_skips_off_topic_products(tmp_path: Path) -> None:
@@ -237,3 +242,12 @@ def test_drive_basket_cli_reports_error_without_history(tmp_path: Path) -> None:
     )
     assert result.exit_code == 1
     assert "aucune offre connue" in result.output
+
+
+def test_basket_add_and_remove_are_mutually_exclusive(monkeypatch) -> None:
+    monkeypatch.setattr(cli, "compare_from_history", lambda *a, **k: {})
+    result = RUNNER.invoke(
+        app, ["drive", "basket", "--items", "riz", "--add-to-cart", "--remove-from-cart"]
+    )
+    assert result.exit_code != 0
+    assert "Choisis soit" in result.output

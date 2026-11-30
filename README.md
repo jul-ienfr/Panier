@@ -93,12 +93,18 @@ panier drive pick examples/shopping-list.yaml examples/prices.yaml
 panier drive open examples/shopping-list.yaml --drive leclerc --profile panier
 ```
 
+`drive plan` et `drive open` acceptent aussi `--items riz,thon` (alternative au
+fichier YAML), comme `drive collect` et `drive basket`. Sans `--drive`, ils
+prennent le premier drive actif du foyer (`leclerc` si aucun foyer n'est actif).
+
 `drive zone` résout un code postal ou une ville via l'API géo publique, interroge
 Overpass pour les drives du rayon, puis présélectionne les enseignes collectables
-les plus proches (`--enable/--disable` pour ajuster). `drive basket` compare
-ensuite une liste de courses **sur les prix déjà collectés** de l'historique
-local, restreint aux enseignes actives du foyer : il renvoie la couverture de
-chaque drive et la meilleure combinaison. Aucun réseau pour cette étape.
+les plus proches (`--enable/--disable` pour ajuster). Par défaut, il n'affiche
+que les magasins du panier : `--all` liste aussi les commerces hors panier.
+`drive basket` compare ensuite une liste de courses **sur les prix déjà
+collectés** de l'historique local, restreint aux enseignes actives du foyer : il
+renvoie la couverture de chaque drive et la meilleure combinaison. Aucun réseau
+pour cette étape.
 
 ```bash
 panier drive zone 83440 --radius 20 --format json
@@ -113,10 +119,10 @@ python -m panier.managed_browser_shim navigate --url ... --profile courses --sit
 
 - Base URL surchargeable : `PANIER_MANAGED_BROWSER_URL` (ex. `http://127.0.0.1:9388` pour un daemon secondaire).
 - Commande entièrement surchargeable : `PANIER_MANAGED_BROWSER_COMMAND` ou `--browser-command`.
-- Chaque drive exige son profil déclaré côté daemon (`courses`, `courses-auchan`, `courses-carrefour`, `courses-superu`, …), sinon erreur HTTP 500/404 de policy.
+- Chaque drive exige son profil déclaré côté daemon (`courses`, `courses-auchan`, `courses-carrefour`, `courses-intermarche`, `courses-superu`, …), sinon erreur HTTP 500/404 de policy ; le CLI rappelle alors le correctif (`POST /managed/profiles/ensure` ou `--profile`).
 - `drive pick` choisit ensuite le meilleur produit parmi des offres collectées : correspondance du type demandé d’abord, puis prix.
 
-État de la validation live (daemon v2) : shim et chaîne navigate/console-eval validés sur le daemon réel ; Leclerc, Carrefour et Super U collectent avec prix au kilo ; Auchan répond sans anti-bot mais exige la sélection du magasin sur un profil neuf (sinon toutes les cartes sont `outOfStock`) ; Intermarché reste bloqué par DataDome.
+État de la validation live (daemon v2) : shim et chaîne navigate/console-eval validés sur le daemon réel ; Leclerc, Carrefour et Super U collectent avec prix au kilo ; Auchan répond sans anti-bot mais exige la sélection du magasin sur un profil neuf (sinon toutes les cartes sont `outOfStock`) ; Intermarché collecte aussi (profil `courses-intermarche`, ~5 s pour 2 articles, 63 produits sur « riz », aucun challenge DataDome mesuré le 2026-11-30) et son panier est lisible/ajoutable via le drawer `#mini-cart-id` (ajout validé : 1 article ajouté, relu, puis retiré).
 
 ### Recettes comme source primaire
 
@@ -268,7 +274,7 @@ Deux sources de vérité, dans cet ordre :
 1. **Badge promo lu dans le DOM du drive** (`-15% Mardi PASS`, `ICI PRIX MINI`, `10 % cagnottés`). C'est la seule source fiable : le drive sait qu'il applique une offre, la collecte ne voit qu'un instantané.
 2. **Baisse ≥ 10 % sur un MÊME produit** par rapport à sa propre médiane historique. Le regroupement se fait sur `(ingrédient, magasin, libellé, prix au kilo)` : comparer deux références du même ingrédient (« Pâtes Eco+ 1 kg » à 0,88 € vs « Penne Turini 500 g » à 0,55 €) ne mesure pas une promotion mais un changement de produit, et le prix au kilo est indispensable puisque les drives réutilisent un même libellé pour plusieurs formats (Carrefour : « Haricots rouges » à 1,45 € et 0,69 €).
 
-Leclerc et Intermarché n'exposent aucun badge promo exploitable dans leur DOM : pour ces deux drives, seule la détection par baisse de prix fonctionne.
+Leclerc n'expose aucun badge promo exploitable dans son DOM : seule la détection par baisse de prix fonctionne. Intermarché expose `[data-testid=custom-banner-promotion-id]` : un libellé chiffré (« 5 % en avantage carte », « -80 % sur le 2ème ») est lu comme badge ; les opérations sans pourcentage (« contre la vie chère ») sont ignorées et retombent sur la baisse de prix.
 
 Les drives réutilisent un même libellé pour plusieurs références (Carrefour : « Morceaux de Thon au Naturel SIMPL » à 0,99 € et 1,95 €). L'identité d'un produit est donc sa **référence de fiche lue dans l'URL** — EAN chez Carrefour (`/p/courgettes-3276558381121`), id de fiche chez Super U (`/459339.html`) — et seulement à défaut le couple `libellé + prix au kilo`. Leclerc ne met dans son URL que des numéros de magasin : il reste sur le repli libellé + €/kg.
 
@@ -352,11 +358,11 @@ GitHub Actions (Python 3.11/3.12) exécute `ruff check`, `pytest` et `python scr
 |---|---|---|---|---|
 | Leclerc | ✅ (tri=2/4) | ✅ validée | ✅ | ⚠️ anti-bot variable |
 | Auchan | ✅ | ✅ validée (profil `courses-auchan`, magasin Viuz En Sallaz + checkpoint, 7/7 articles) | ✅ | ✅ validée |
-| Carrefour | ✅ (`/s?q=`) | ✅ validée (profil `courses-carrefour`, 15 offres) | ✅ flow dédié | code + fake-runner tests |
-| Super U | ✅ (`/recherche?q=`) | ✅ validée (profil `courses-superu`) | ✅ | ✅ |
-| Intermarché | URL connue | ❌ DataDome bloque l'extraction fiable | ❌ | ❌ |
+| Carrefour | ✅ (`/s?q=`) | ✅ validée (profil `courses-carrefour`, 15 offres) | ✅ drawer + libellés `Supprimer … du panier` | ✅ ajout/retrait validés (session connectée) |
+| Super U | ✅ (`/recherche?q=`) | ✅ validée (profil `courses-superu`) | ✅ `/panier` + libellés `Retirer une quantité de …` | ✅ ajout/retrait validés (session connectée, identifiants `pass` déclarés) |
+| Intermarché | ✅ (`/recherche/`) | ✅ validée (profil `courses-intermarche`, 63 produits sur « riz ») | ✅ drawer `#mini-cart-id` | ✅ ajout validé (PDP « Ajouter au panier ») |
 
-Chaque drive exige son profil déclaré côté Managed Browser (`courses`, `courses-auchan`, `courses-carrefour`, `courses-superu`) : un profil manquant provoque une erreur HTTP 500 de politique. Le profil est résolu automatiquement par `managed_browser_profile_for_drive`.
+Chaque drive exige son profil déclaré côté Managed Browser (`courses`, `courses-auchan`, `courses-carrefour`, `courses-intermarche`, `courses-superu`) : un profil manquant provoque une erreur HTTP 500 de politique. Le profil est résolu automatiquement par `managed_browser_profile_for_drive`.
 
 ## Déterminisme et garde-fou LLM
 
