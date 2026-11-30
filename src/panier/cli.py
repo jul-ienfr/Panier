@@ -4713,6 +4713,53 @@ def _collect_zone_drives(
     typer.echo(yaml.safe_dump({"offers": payload["offers"]}, allow_unicode=True, sort_keys=False))
 
 
+@drive_app.command("slots")
+def drive_slots(
+    store: Annotated[str, typer.Option("--store", help="Enseigne cible (pilote: carrefour)")] = "carrefour",
+    date: Annotated[str | None, typer.Option("--date", help="Jour à réserver, ex. 'Mar 1 Déc'")] = None,
+    time: Annotated[str | None, typer.Option("--time", help="Créneau, ex. '09:30 - 10:00'")] = None,
+    confirm: Annotated[bool, typer.Option("--confirm", help="Réserver réellement le créneau")] = False,
+    profile: Annotated[str, typer.Option("--profile")] = "courses",
+    data_dir: Annotated[Path, typer.Option("--data-dir")] = DEFAULT_DATA_DIR,
+    output_format: OutputFormat = "text",
+) -> None:
+    """Liste (ou réserve) les créneaux drive disponibles.
+
+    Lecture seule par défaut. La réservation exige `--confirm` ET `--date`/`--time`.
+    """
+    from panier.slots import list_or_book_slots
+
+    normalized = store.strip().lower()
+    if normalized != "carrefour":
+        raise typer.BadParameter(
+            "créneaux : pilote limité à carrefour (les autres enseignes n'ont pas encore "
+            "de lecture de créneaux validée)"
+        )
+    household = load_active_household(data_dir)
+    url = household.store_url_for(normalized) if household is not None else None
+    if not url:
+        url = "https://www.carrefour.fr/magasin/market-callian/drive"
+    accounts = (household.drive_accounts if household is not None else {}) or {}
+    browser_profile = accounts.get(normalized) or f"courses-{normalized}"
+    dry_run = not (confirm and date and time)
+    result = list_or_book_slots(
+        url=url, profile=browser_profile, date=date, time=time, dry_run=dry_run
+    )
+    if normalize_output_format(output_format) == "json":
+        echo_json(result)
+        return
+    if not result.get("ok"):
+        typer.echo(f"Échec: {result.get('error')}", err=True)
+        raise typer.Exit(code=1)
+    if dry_run:
+        typer.echo(f"Créneaux {normalized} — {len(result.get('slots') or [])} disponible(s)")
+        for slot in result.get("slots") or []:
+            typer.echo(f"  {slot}")
+        typer.echo("Lecture seule : ajoutez --date/--time et --confirm pour réserver.")
+    else:
+        typer.echo(f"Créneau réservé: {date} {time}" if result.get("booked") else "Réservation non confirmée")
+
+
 @drive_app.command("collect")
 def drive_collect(
     shopping_list: Annotated[
