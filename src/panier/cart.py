@@ -84,7 +84,7 @@ def store_search_url(store: str, query: str) -> str:
 def store_cart_url(store: str) -> str:
     normalized = normalize_name(store)
     if normalized == "leclerc":
-        return f"{leclerc_store_base_url()}/mon-panier.aspx"
+        return f"{leclerc_store_base_url()}/detail-panier.aspx"
     if normalized == "auchan":
         return "https://www.auchan.fr/panier"
     if normalized == "carrefour":
@@ -359,29 +359,219 @@ async ({ expected = [], store = null }) => {
   const textOf = (node) => (node?.innerText || node?.textContent || '').replace(/\s+/g, ' ').trim();
   const pageText = [document.title || '', document.body?.innerText || ''].join(' ').slice(0, 6000);
   const blockedBy = /captcha-delivery|datadome|captcha|robot|verification/i.test(pageText) ? 'anti_bot_challenge' : null;
+
+  // Carrefour : le panier réel est un drawer sur la page drive/magasin.
+  // /cart renvoie une page d'erreur ; on lit donc le drawer si présent.
+  const normalizedStore = norm(store || '');
+  if (normalizedStore === 'carrefour') {
+    const drawer = document.querySelector('.basket-panel__drawer, [class*="basket-panel__drawer"]');
+    const drawerText = textOf(drawer);
+    const visibleDrawerText = drawerText.slice(0, 1200);
+    const loginRequired = /connectez-vous pour retrouver vos produits favoris|me connecter|creer mon compte/i.test(visibleDrawerText)
+      && /votre panier est vide|panier est vide/i.test(visibleDrawerText);
+    if (loginRequired) {
+      return {
+        ok: false,
+        mode: 'read_only_cart_status',
+        store,
+        url: location.href,
+        blocked_by: 'login_required',
+        message: "session non connectée : le panier réel n'est pas lisible (drawer Carrefour)",
+        counts: { expected: expected.length, actual_candidates: 0, matched: 0, unmatched_expected: expected.length },
+        actual_lines: [],
+        expected_matches: expected.map((line, index) => ({
+          expected_index: index,
+          item: line.item || '',
+          product: line.product || '',
+          expected_quantity: line.quantity || 1,
+          matched: false,
+          confidence: 'none',
+          actual_index: null,
+          actual_quantity: null,
+          matched_tokens: [],
+        })),
+        visible_text_excerpt: visibleDrawerText.slice(0, 320),
+      };
+    }
+    if (!drawer) {
+      return {
+        ok: false,
+        mode: 'read_only_cart_status',
+        store,
+        url: location.href,
+        blocked_by: 'cart_unavailable',
+        message: "drawer panier Carrefour non ouvert",
+        counts: { expected: expected.length, actual_candidates: 0, matched: 0, unmatched_expected: expected.length },
+        actual_lines: [],
+        expected_matches: [],
+      };
+    }
+    const emptyDrawer = /votre panier est vide|panier est vide/i.test(visibleDrawerText);
+    const root = drawer;
+    const selector = '[data-testid*="cart" i], [data-testid*="basket" i], [data-testid*="product" i], [class*="cart-item" i], [class*="basket-item" i], [class*="product-item" i], [class*="CartItem" i], article, li';
+    const seen = new Set();
+    const actualLines = (emptyDrawer ? [] : Array.from(root.querySelectorAll(selector))).map((node) => {
+      const text = textOf(node);
+      if (!text || text.length < 8 || !/[0-9]|€|eur|supprimer|retirer|quantit/i.test(text)) return null;
+      if (/(?:^|\s)(mon panier|votre panier est vide|me connecter|creer mon compte|profitez de toutes nos promos)(?:\s|$)/i.test(text)
+          && !/[0-9]+,[0-9]{2}\s*€/.test(text)) return null;
+      const key = text.slice(0, 240);
+      if (seen.has(key)) return null;
+      seen.add(key);
+      const normalized = norm(text);
+      const quantityMatch = text.match(/(?:quantit[eé]\s*:?\s*|x\s*)(\d{1,3})/i)
+        || text.match(/\b(\d{1,3})\s*(?:article|produit)/i);
+      return {
+        text: text.slice(0, 280),
+        normalized,
+        quantity: quantityMatch ? Number(quantityMatch[1]) : null,
+        tokens: tokens(text),
+      };
+    }).filter(Boolean).slice(0, 60);
+
+    const expectedMatches = expected.map((line, index) => {
+      const wanted = tokens([line.product, line.item].filter(Boolean).join(' '));
+      let best = null;
+      for (let actualIndex = 0; actualIndex < actualLines.length; actualIndex += 1) {
+        const actual = actualLines[actualIndex];
+        const matchedTokens = wanted.filter((token) => actual.tokens.includes(token) || actual.normalized.includes(token));
+        const score = wanted.length ? matchedTokens.length / wanted.length : 0;
+        if (!best || score > best.score) best = { actualIndex, score, matchedTokens };
+      }
+      const confidence = !best || best.score === 0 ? 'none' : best.score >= 0.75 ? 'high' : 'low';
+      const actual = best && best.score > 0 ? actualLines[best.actualIndex] : null;
+      return {
+        expected_index: index,
+        item: line.item || '',
+        product: line.product || '',
+        expected_quantity: line.quantity || 1,
+        matched: Boolean(actual) && confidence !== 'none',
+        confidence,
+        actual_index: actual ? best.actualIndex : null,
+        actual_quantity: actual ? actual.quantity : null,
+        matched_tokens: best ? best.matchedTokens : [],
+      };
+    });
+    return {
+      ok: true,
+      mode: 'read_only_cart_status',
+      store,
+      url: location.href,
+      blocked_by: blockedBy,
+      counts: {
+        expected: expected.length,
+        actual_candidates: actualLines.length,
+        matched: expectedMatches.filter((match) => match.matched).length,
+        unmatched_expected: expectedMatches.filter((match) => !match.matched).length,
+      },
+      actual_lines: actualLines.map(({ tokens: _tokens, normalized: _normalized, ...line }) => line),
+      expected_matches: expectedMatches,
+      visible_text_excerpt: visibleDrawerText.slice(0, 320) || pageText.slice(0, 320),
+    };
+  }
+
+  // Intermarché : panier en drawer <dialog id="mini-cart-id">, pas de page /panier.
+  if (normalizedStore === 'intermarche') {
+    const drawer = document.querySelector('dialog#mini-cart-id');
+    const visible = textOf(drawer).slice(0, 1200);
+    if (!drawer || !drawer.hasAttribute('open')) {
+      return {
+        ok: false,
+        mode: 'read_only_cart_status',
+        store,
+        url: location.href,
+        blocked_by: 'cart_unavailable',
+        message: "drawer panier Intermarché non ouvert",
+        counts: { expected: expected.length, actual_candidates: 0, matched: 0, unmatched_expected: expected.length },
+        actual_lines: [],
+        expected_matches: [],
+      };
+    }
+    const emptyDrawer = /votre panier est vide/i.test(visible);
+    const seen = new Set();
+    const actualLines = (emptyDrawer ? [] : Array.from(drawer.querySelectorAll('li'))).map((node) => {
+      const text = textOf(node);
+      // Une ligne de panier porte « N Exemplaires dans le panier » ; les
+      // vignettes de suggestion du drawer portent un prix mais pas ce libellé.
+      if (!text || !/€/.test(text) || !/exemplaires?\s+dans\s+le\s+panier/i.test(text)) return null;
+      const key = text.slice(0, 240);
+      if (seen.has(key)) return null;
+      seen.add(key);
+      const quantityMatch = text.match(/(\d{1,3})\s*exemplaires?\s+dans\s+le\s+panier/i);
+      return {
+        text: text.slice(0, 280),
+        normalized: norm(text),
+        quantity: quantityMatch ? Number(quantityMatch[1]) : null,
+        tokens: tokens(text),
+      };
+    }).filter(Boolean).slice(0, 60);
+
+    const expectedMatches = expected.map((line, index) => {
+      const wanted = tokens([line.product, line.item].filter(Boolean).join(' '));
+      let best = null;
+      for (let actualIndex = 0; actualIndex < actualLines.length; actualIndex += 1) {
+        const actual = actualLines[actualIndex];
+        const matchedTokens = wanted.filter((token) => actual.tokens.includes(token) || actual.normalized.includes(token));
+        const score = wanted.length ? matchedTokens.length / wanted.length : 0;
+        if (!best || score > best.score) best = { actualIndex, score, matchedTokens };
+      }
+      const confidence = !best || best.score === 0 ? 'none' : best.score >= 0.75 ? 'high' : 'low';
+      const actual = best && best.score > 0 ? actualLines[best.actualIndex] : null;
+      return {
+        expected_index: index,
+        item: line.item || '',
+        product: line.product || '',
+        expected_quantity: line.quantity || 1,
+        matched: Boolean(actual) && confidence !== 'none',
+        confidence,
+        actual_index: actual ? best.actualIndex : null,
+        actual_quantity: actual ? actual.quantity : null,
+        matched_tokens: best ? best.matchedTokens : [],
+      };
+    });
+    return {
+      ok: true,
+      mode: 'read_only_cart_status',
+      store,
+      url: location.href,
+      blocked_by: blockedBy,
+      counts: {
+        expected: expected.length,
+        actual_candidates: actualLines.length,
+        matched: expectedMatches.filter((match) => match.matched).length,
+        unmatched_expected: expectedMatches.filter((match) => !match.matched).length,
+      },
+      actual_lines: actualLines.map(({ tokens: _tokens, normalized: _normalized, ...line }) => line),
+      expected_matches: expectedMatches,
+      visible_text_excerpt: visible.slice(0, 320),
+    };
+  }
+
   const root = document.querySelector('[class*="cart" i], [class*="panier" i], [data-testid*="cart" i], [data-testid*="basket" i], main') || document.body;
   const selector = '[data-testid*="cart" i], [data-testid*="basket" i], [data-testid*="product" i], [class*="cart" i], [class*="basket" i], [class*="panier" i], [class*="product" i], [class*="item" i], article, li';
   const seen = new Set();
   const actualLines = Array.from(root.querySelectorAll(selector)).map((node) => {
     const text = textOf(node);
     if (!text || text.length < 8 || !/[0-9]|€|eur|panier|supprimer|retirer|quantit/i.test(text)) return null;
+    // Leclerc : gros formulaire ASP.NET -> le selecteur generique remonte aussi
+    // les blocs de synthese (Total, Tickets, Mon panier, Parametrer cookies,
+    // Detail panier, Epicerie). On ne garde que les lignes qui ressemblent a
+    // un article : prix unitaire (x,xx € / kg|g|l|...) OU pas de mot-clef de synthese.
+    if (/(?:^|\s)(total|tickets|param[eé]trer|mon panier|livraison|livr[eé]|valider|modifier|retour au magasin|detail panier|epicerie|épicerie)(?:\s|$)/i.test(text) && !/[0-9]+,[0-9]{2}\s*€\s*\/\s*(kg|g|l|cl|ml|piece|pi[eè]ce)/i.test(text)) return null;
     const key = text.slice(0, 240);
     if (seen.has(key)) return null;
     seen.add(key);
-    const quantityMatch = text.match(/(?:quantit[eé]\s*:?\s*)?([0-9]+)\s*(?:x|×)?/i);
-    const priceMatch = text.match(/([0-9]+(?:[,.][0-9]{1,2})?)\s*(?:€|eur)/i);
-    const controls = Array.from(node.querySelectorAll('button, a, input[type=button], input[type=submit], [role=button]'));
-    const controlLabels = controls.map((el) => [el.innerText, el.textContent, el.getAttribute?.('aria-label'), el.getAttribute?.('title'), el.value]
-      .filter(Boolean).join(' ').replace(/\s+/g, ' ').trim()).filter(Boolean);
+    const normalized = norm(text);
+    const quantityMatch = text.match(/(?:quantit[eé]\s*:?\s*|x\s*)(\d{1,3})/i)
+      || text.match(/\b(\d{1,3})\s*(?:article|produit)/i);
     return {
-      title: text.slice(0, 180),
-      visible_text: text.slice(0, 500),
+      text: text.slice(0, 280),
+      normalized,
       quantity: quantityMatch ? Number(quantityMatch[1]) : null,
-      price_text: priceMatch ? priceMatch[0] : null,
-      removable: controlLabels.some((label) => /supprimer|retirer|remove|moins|less|enlever/i.test(label)),
-      control_labels: controlLabels.slice(0, 8),
+      tokens: tokens(text),
     };
-  }).filter(Boolean).slice(0, 80);
+  }).filter(Boolean).slice(0, 60);
+
   const expectedMatches = expected.map((line, index) => {
     const wanted = norm(line.product || line.item);
     const wantedTokens = tokens(wanted);
@@ -620,6 +810,43 @@ def cart_lines_from_recommendation(
     }
 
 
+def cart_lines_from_basket(payload: dict) -> dict[str, list[CartLine]]:
+    """Lignes de panier depuis le payload `drive basket` (recommandation).
+
+    Le payload expose `recommendation.by_item` = {item: {product, store, price,
+    url}} ; on regroupe par enseigne pour pousser le panier recommandé dans les
+    drives réellement retenus.
+    """
+    recommendation = payload.get("recommendation") if isinstance(payload, dict) else None
+    if not isinstance(recommendation, dict):
+        return {}
+    by_item = recommendation.get("by_item")
+    entries = by_item if isinstance(by_item, list) else []
+    grouped: dict[str, list[CartLine]] = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        store = str(entry.get("store") or "").strip()
+        if not store:
+            continue
+        item_name = str(entry.get("item") or "").strip()
+        product = str(entry.get("product") or item_name).strip()
+        grouped.setdefault(store, []).append(
+            CartLine(
+                store=store,
+                item=item_name,
+                product=product,
+                quantity=1,
+                url=entry.get("url") or None,
+                search_url=store_search_url(store, product or item_name),
+                status="offer_collected",
+            )
+        )
+    return {
+        store: sorted(lines, key=lambda line: line.item) for store, lines in sorted(grouped.items())
+    }
+
+
 def cart_items_param(lines: list[CartLine]) -> str:
     """Encode les lignes panier en format historique compact."""
     return "\n".join(
@@ -761,7 +988,18 @@ async ({ item, product, quantity, dryRun }) => {
     .trim()
     .toLowerCase();
   const wanted = norm(product || item);
-  const challenge = /datadome|captcha|geo-?block/i.test(document.documentElement?.outerHTML || '');
+  const wantedTokens = wanted.split(/[^a-z0-9]+/).filter((token) => token.length >= 3);
+  // Le SDK DataDome est présent sur TOUTES les pages Carrefour : sa simple
+  // présence dans le HTML n'est pas un challenge. On ne bloque que sur un
+  // signal réel (URL/iframe DataDome, page « accès refusé », texte anti-robot).
+  const challenge = (() => {
+    const href = location.href || '';
+    const body = (document.body?.innerText || '').slice(0, 4000);
+    const title = document.title || '';
+    return /captcha-delivery\.com|geo\.captcha|ct\.captcha/i.test(href)
+      || /acc[eè]s (refus|bloqu)|verify (you are|that you are) (a )?human|v[ée]rifiez que vous [eê]tes (un )?humain|unusual traffic/i.test(title + ' ' + body)
+      || Boolean(document.querySelector('iframe[src*=captcha-delivery], #datadome-captcha, .datadome-captcha, [id*=dd-captcha]'));
+  })();
   if (challenge) {
     return {
       item, product, url: location.href,
@@ -771,62 +1009,474 @@ async ({ item, product, quantity, dryRun }) => {
       error: 'Carrefour bloque la page (anti-bot/geoblock); ajout panier non exécuté.',
     };
   }
-  const wantedTokens = wanted.split(/[^a-z0-9]+/).filter((token) => token.length >= 3);
   const textOf = (node) => norm(node?.innerText || node?.textContent || '');
-  const nodes = Array.from(document.querySelectorAll(
-    '[data-testid="product-card"], [data-testid*=product], article[class*=product], [class*=ProductCard], [class*=product-card], article'
-  ));
-  const scored = nodes
-    .map((node) => {
-      const text = textOf(node);
-      if (!text || !/\d|€|ajouter/.test(text)) return null;
-      const score = wantedTokens.reduce((total, token) => total + (text.includes(token) ? 1 : 0), 0);
-      const exact = wanted && text.includes(wanted);
-      return { node, score: exact ? score + 5 : score };
+  const waitFor = async (fn, tries) => {
+    for (let i = 0; i < tries; i += 1) {
+      const value = fn();
+      if (value) return value;
+      await sleep(250);
+    }
+    return null;
+  };
+  // La fiche produit est hydratée en JS après la navigation : sans attente, le
+  // h1 et le bouton d'ajout ne sont pas encore rendus.
+  await waitFor(() => document.querySelector('h1')?.innerText, 24);
+  await waitFor(
+    () => Array.from(document.querySelectorAll('button,[role=button]')).some(
+      (b) => /ajouter/i.test((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || ''))
+    ),
+    20
+  );
+  const cartCount = () => {
+    const el = Array.from(document.querySelectorAll('button,a,[role=button]'))
+      .find((e) => /panier/i.test(e.innerText || '') && /articles?/i.test(e.innerText || ''));
+    const match = (el?.innerText || '').match(/(\d+)\s*articles?/i);
+    return match ? Number(match[1]) : null;
+  };
+  // Les boutons portent « Ajouter le produit <libellé exact> au panier » :
+  // c'est la clé la plus fiable, y compris quand une « carte » est en fait un
+  // conteneur de grille qui mélange plusieurs produits.
+  const productAddButtons = Array.from(document.querySelectorAll('button, [role=button]'))
+    .map((el) => {
+      const aria = el.getAttribute?.('aria-label') || '';
+      const match = aria.match(/ajouter le produit (.*?) au panier/i);
+      return { el, label: match ? match[1] : '', isProductAdd: Boolean(match) };
     })
-    .filter(Boolean)
-    .sort((a, b) => b.score - a.score);
-  const card = scored.find((entry) => entry.score > 0)?.node || null;
-  const catalogFound = Boolean(card);
-  const visibleText = card ? (card.innerText || card.textContent || '').replace(/\s+/g, ' ').trim() : '';
-  const controls = card ? Array.from(card.querySelectorAll('button, a[role=button], input[type=button], [role=button]')) : [];
-  const addButton = controls.find((el) => {
-    const label = [el.innerText, el.textContent, el.getAttribute?.('aria-label'), el.getAttribute?.('title')]
-      .filter(Boolean).join(' ');
-    const disabled = el.disabled || el.getAttribute?.('aria-disabled') === 'true';
-    if (disabled) return false;
-    if (/supprimer|retirer|moins|indisponible|rupture/i.test(label)) return false;
-    if (/paiement|payer|commande|commander|valider|checkout/i.test(label)) return false;
-    return /ajouter/i.test(label) || /panier/i.test(label);
-  });
+    .filter((entry) => entry.isProductAdd
+      && !entry.el.disabled
+      && entry.el.getAttribute?.('aria-disabled') !== 'true');
+  const matchesAllTokens = (label) => {
+    const text = norm(label);
+    return wantedTokens.length > 0 && wantedTokens.every((token) => text.includes(token));
+  };
+  const onPdp = /\/p\//.test(location.href);
+  const h1 = (document.querySelector('h1')?.innerText || '').replace(/\s+/g, ' ').trim();
+  const titleNorm = norm(h1);
+  const titleHits = wantedTokens.filter((token) => titleNorm.includes(token)).length;
+  const titleMatches = Boolean(h1) && wantedTokens.length > 0
+    && titleHits >= Math.max(1, Math.ceil(wantedTokens.length / 2));
+  let card = null;
+  let addButton = null;
+  if (onPdp) {
+    // Fiche produit : le carrousel de recommandations porte aussi des boutons
+    // « Ajouter le produit <autre produit> au panier ». Seul un libellé qui
+    // contient TOUS les tokens demandés est retenu.
+    if (titleMatches) {
+      addButton = productAddButtons.find((entry) => matchesAllTokens(entry.label))?.el || null;
+    }
+  } else {
+    // Page de recherche : uniquement le bouton dont le libellé exact contient
+    // tous les tokens. Pas de repli « carte » : un conteneur de grille mélange
+    // plusieurs produits et faisait ajouter le voisin (« blanc » au lieu
+    // d'« étuvé »).
+    addButton = productAddButtons.find((entry) => matchesAllTokens(entry.label))?.el || null;
+  }
+  const catalogFound = onPdp ? titleMatches : Boolean(addButton);
+  const visibleText = addButton
+    ? (addButton.getAttribute?.('aria-label') || addButton.innerText || '').trim()
+    : h1;
   const addable = Boolean(addButton);
-  const beforeCartText = document.body?.innerText || '';
+  const openCart = async () => {
+    if (document.querySelector('.basket-panel__drawer, [class*="basket-panel__drawer"]')) return true;
+    // L'en-tête Carrefour est `button.mainbar-item-cart` (texte « Mon panier »),
+    // sans « articles » : l'ancien filtre ne le trouvait jamais et la quantité
+    // « avant » restait illisible.
+    const findHeader = () => document.querySelector('button.mainbar-item-cart, [data-testid="mainbar-item-cart"]')
+      || Array.from(document.querySelectorAll('a,button,[role=button]')).find((e) => {
+        const label = (e.innerText || '').trim();
+        return /^mon panier$/i.test(label) || (/paniers?/i.test(label) && !/ajouter/i.test(label));
+      });
+    // L'en-tête est hydraté en JS : sans attente, le bouton n'existe pas encore.
+    const btn = findHeader() || (await waitFor(findHeader, 20));
+    if (!btn) return false;
+    btn.click();
+    return Boolean(await waitFor(
+      () => document.querySelector('.basket-panel__drawer, [class*="basket-panel__drawer"]'),
+      20
+    ));
+  };
+  // Le libellé « Retirer N <produit> » porte la QUANTITÉ de la ligne : c'est la
+  // seule preuve fiable quand on ré-ajoute un produit déjà présent (le compteur
+  // d'en-tête compte les articles distincts et ne bouge pas).
+  const quantityFor = () => {
+    const btn = Array.from(document.querySelectorAll('button[aria-label]')).find((b) => {
+      const label = b.getAttribute('aria-label') || '';
+      if (!/^Retirer \d+ /i.test(label)) return false;
+      const text = norm(label);
+      return wantedTokens.length > 0 && wantedTokens.every((token) => text.includes(token));
+    });
+    if (!btn) return 0;
+    const match = (btn.getAttribute('aria-label') || '').match(/^Retirer (\d+)/i);
+    return match ? Number(match[1]) : 1;
+  };
+  const beforeCount = cartCount();
+  const beforeBody = document.body?.innerText || '';
+  let quantityBefore = null;
+  let quantityAfter = null;
+  let clicked = false;
+  let error = null;
+  if (addable && !dryRun) {
+    try {
+      if (await openCart()) {
+        quantityBefore = quantityFor();
+      }
+      addButton.click();
+      clicked = true;
+      await sleep(2200);
+      if (await openCart()) {
+        quantityAfter = quantityFor();
+      }
+    } catch (err) {
+      error = err?.message || String(err);
+    }
+  }
+  const afterCount = cartCount();
+  const afterBody = document.body?.innerText || '';
+  const quantityKnown = quantityBefore !== null && quantityAfter !== null;
+  const countsKnown = beforeCount !== null && afterCount !== null;
+  // Re-cliquer « Ajouter » sur un produit déjà présent ne change pas la
+  // quantité (mesuré : 1 -> 1) : ce n'est pas un échec, c'est un doublon.
+  // Quand le drawer ne s'ouvre pas (Carrefour ignore un ré-ajout), la quantité
+  // est illisible : le compteur d'en-tête inchangé et non nul reste la seule
+  // preuve disponible que l'article est déjà compté au panier.
+  const alreadyInCart = (quantityKnown && quantityBefore >= 1 && quantityAfter === quantityBefore)
+    || (countsKnown && clicked && !error && beforeCount >= 1 && afterCount === beforeCount);
+  const changed = quantityKnown
+    ? quantityAfter > quantityBefore
+    : countsKnown
+      ? afterCount > beforeCount
+      : beforeBody !== afterBody;
+  return {
+    item, product, url: location.href,
+    catalog_found: catalogFound,
+    addable,
+    inserted: clicked && !error && changed,
+    clicked,
+    changed_after_click: changed,
+    cart_count_before: beforeCount,
+    cart_count_after: afterCount,
+    cart_quantity_before: quantityBefore,
+    cart_quantity_after: quantityAfter,
+    already_in_cart: Boolean(alreadyInCart),
+    cart_header_found: Boolean(document.querySelector('button.mainbar-item-cart, [data-testid="mainbar-item-cart"]')),
+    cart_drawer_open: Boolean(document.querySelector('.basket-panel__drawer, [class*="basket-panel__drawer"]')),
+    button_label: addButton ? (addButton.getAttribute?.('aria-label') || addButton.innerText || '').trim() : '',
+    visible_text: visibleText.slice(0, 500),
+    error,
+  };
+}
+"""
+
+
+INTERMARCHE_CART_ADD_EVAL_JS = r"""
+async ({ item, product, quantity, dryRun }) => {
+  /* ruff: noqa: E501 */
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const norm = (value) => String(value || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+  const wanted = norm(product || item);
+  const href = location.href || '';
+  const html = document.documentElement?.outerHTML || '';
+  if (/captcha-delivery/i.test(href) || /captcha-delivery\.com|datadome-captcha/i.test(html)) {
+    return {
+      item, product, url: href,
+      catalog_found: false, addable: false, inserted: false, clicked: false,
+      changed_after_click: false, button_label: '', visible_text: '',
+      blocked_by: 'anti_bot_challenge',
+      error: 'Intermarché bloque la page (anti-bot); ajout panier non exécuté.',
+    };
+  }
+  const waitFor = async (fn, tries) => {
+    for (let i = 0; i < tries; i += 1) {
+      const value = fn();
+      if (value) return value;
+      await sleep(250);
+    }
+    return null;
+  };
+  // La PDP est hydratée en JS : lire/clicker avant les listeners ne fait rien.
+  await waitFor(() => document.querySelector('h1')?.innerText, 24);
+  await waitFor(
+    () => Array.from(document.querySelectorAll('button')).some((b) => /ajouter au panier/i.test(b.innerText || '')),
+    16
+  );
+  const wantedTokens = wanted.split(/[^a-z0-9]+/).filter((token) => token.length >= 3);
+  const title = (document.querySelector('h1')?.innerText || document.title || '').replace(/\s+/g, ' ').trim();
+  const matchedTokens = wantedTokens.filter((token) => norm(title).includes(token)).length;
+  const titleMatches = wantedTokens.length > 0 && matchedTokens >= Math.max(1, Math.ceil(wantedTokens.length / 2));
+  const controls = Array.from(document.querySelectorAll(
+    'button[data-testid*="add-to-cart"], button[aria-label*="Ajouter"], button'
+  ));
+  // Le bouton de la fiche produit a un libellé VISIBLE « Ajouter au panier ».
+  // Les vignettes de suggestion n'ont qu'un aria-label « Ajouter un exemplaire
+  // du produit au panier » et aucun texte : les exclure évite d'ajouter un
+  // produit voisin au lieu de celui demandé.
+  const addButton = controls.find((el) => {
+    const visibleLabel = [el.innerText, el.textContent].filter(Boolean).join(' ');
+    const aria = el.getAttribute?.('aria-label') || '';
+    if (el.disabled || el.getAttribute?.('aria-disabled') === 'true') return false;
+    if (/supprimer|retirer|vider/i.test(visibleLabel)) return false;
+    if (!/ajouter au panier/i.test(visibleLabel)) return false;
+    return /produit|panier/i.test(aria) || visibleLabel.length > 0;
+  });
+  const cartCount = () => {
+    const header = Array.from(document.querySelectorAll('button,[role=button]'))
+      .find((b) => (b.getAttribute('aria-label') || '') === 'Panier');
+    const match = (header?.innerText || '').match(/(\d+)\s*produits?\s+dans\s+le\s+panier/i);
+    return match ? Number(match[1]) : null;
+  };
+  const beforeCount = cartCount();
+  const beforeBody = document.body?.innerText || '';
+  const addable = Boolean(addButton);
   let clicked = false;
   let error = null;
   if (addable && !dryRun) {
     try {
       addButton.scrollIntoView({ block: 'center', inline: 'center' });
       await sleep(150);
-      for (let i = 0; i < Math.max(1, Number(quantity || 1)); i += 1) {
-        if (i > 0) await sleep(400);
-        addButton.click();
-        clicked = true;
+      addButton.click();
+      clicked = true;
+      await sleep(2500);
+      // Deux clics « Ajouter » ne cumulent pas (mesuré : 2 clics = 1 article).
+      // Pour une quantité > 1, on incrémente depuis la ligne du drawer.
+      const requested = Math.max(1, Number(quantity || 1));
+      if (requested > 1) {
+        // Le premier clic peut tomber pendant l'animation du toast d'ajout :
+        // on retente l'ouverture au lieu de conclure que le panier est fermé.
+        let opened = null;
+        for (let attempt = 0; attempt < 4 && !opened; attempt += 1) {
+          const header = Array.from(document.querySelectorAll('button,[role=button]'))
+            .find((b) => (b.getAttribute('aria-label') || '') === 'Panier');
+          if (header) header.click();
+          opened = await waitFor(() => document.querySelector('dialog#mini-cart-id[open]'), 12);
+        }
+        const findLine = () => Array.from(document.querySelectorAll('dialog#mini-cart-id li'))
+          .find((li) => /exemplaires?\s+dans\s+le\s+panier/i.test(li.innerText || '')
+            && wantedTokens.some((token) => norm(li.innerText || '').includes(token)));
+        for (let i = 1; i < requested; i += 1) {
+          const plus = findLine()?.querySelector('[data-testid="add-to-cart"]');
+          if (!plus) break;
+          plus.click();
+          await sleep(1500);
+        }
       }
-      await sleep(1500);
     } catch (err) {
       error = err?.message || String(err);
     }
   }
-  const afterCartText = document.body?.innerText || '';
+  const afterCount = cartCount();
+  const cartLine = Array.from(document.querySelectorAll('dialog#mini-cart-id li'))
+    .find((li) => /exemplaires?\s+dans\s+le\s+panier/i.test(li.innerText || ''));
+  const quantityMatch = (cartLine?.innerText || '').match(/(\d+)\s*exemplaires?\s+dans\s+le\s+panier/i);
+  const quantityAfter = quantityMatch ? Number(quantityMatch[1]) : null;
+  const afterBody = document.body?.innerText || '';
+  const countsKnown = beforeCount !== null && afterCount !== null;
+  const changed = countsKnown ? afterCount > beforeCount : beforeBody !== afterBody;
+  return {
+    item, product, url: location.href,
+    catalog_found: titleMatches || Boolean(addButton),
+    addable,
+    inserted: clicked && !error && changed,
+    clicked,
+    changed_after_click: changed,
+    cart_count_before: beforeCount,
+    cart_count_after: afterCount,
+    cart_quantity_after: quantityAfter,
+    button_label: addButton ? (addButton.innerText || addButton.getAttribute?.('aria-label') || '').trim() : '',
+    visible_text: title.slice(0, 200),
+    error,
+  };
+}
+"""
+
+
+INTERMARCHE_CART_REMOVE_EVAL_JS = r"""
+async ({ item, product, quantity, dryRun }) => {
+  /* ruff: noqa: E501 */
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const norm = (value) => String(value || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+  const wanted = norm(product || item);
+  const href = location.href || '';
+  const html = document.documentElement?.outerHTML || '';
+  if (/captcha-delivery/i.test(href) || /captcha-delivery\.com|datadome-captcha/i.test(html)) {
+    return {
+      item, product, url: href,
+      catalog_found: false, removable: false, removed: false, clicked: false,
+      changed_after_click: false, button_label: '', visible_text: '',
+      blocked_by: 'anti_bot_challenge',
+      error: 'Intermarché bloque la page (anti-bot); retrait panier non exécuté.',
+    };
+  }
+  const wantedTokens = wanted.split(/[^a-z0-9]+/).filter((token) => token.length >= 3);
+  const cartLines = () => {
+    const drawer = document.querySelector('dialog#mini-cart-id');
+    if (!drawer) return [];
+    return Array.from(drawer.querySelectorAll('li')).filter(
+      (li) => /exemplaires?\s+dans\s+le\s+panier/i.test(li.innerText || '')
+    );
+  };
+  const beforeLines = cartLines();
+  const scored = beforeLines
+    .map((node) => {
+      const text = norm(node.innerText || '');
+      const score = wantedTokens.reduce((total, token) => total + (text.includes(token) ? 1 : 0), 0);
+      return { node, text, score };
+    })
+    .sort((a, b) => b.score - a.score);
+  const best = scored.find((entry) => entry.score > 0) || null;
+  const catalogFound = Boolean(best);
+  const removeButton = best?.node.querySelector('button[aria-label="Supprimer"]') || null;
+  const removable = Boolean(removeButton);
+  let clicked = false;
+  let error = null;
+  if (removable && !dryRun) {
+    try {
+      removeButton.scrollIntoView({ block: 'center', inline: 'center' });
+      await sleep(150);
+      removeButton.click();
+      clicked = true;
+      await sleep(2000);
+    } catch (err) {
+      error = err?.message || String(err);
+    }
+  }
+  const afterLines = cartLines();
+  const changed = afterLines.length !== beforeLines.length;
+  return {
+    item, product, url: location.href,
+    catalog_found: catalogFound,
+    removable,
+    removed: clicked && !error && changed,
+    clicked,
+    changed_after_click: changed,
+    cart_lines_before: beforeLines.length,
+    cart_lines_after: afterLines.length,
+    button_label: 'Supprimer',
+    visible_text: best ? (best.node.innerText || '').replace(/\s+/g, ' ').slice(0, 300) : '',
+    error,
+  };
+}
+"""
+
+
+SUPERU_CART_ADD_EVAL_JS = r"""
+async ({ item, product, quantity, dryRun }) => {
+  /* ruff: noqa: E501 */
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const norm = (value) => String(value || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+  const wanted = norm(product || item);
+  const html = document.documentElement?.outerHTML || '';
+  const href = location.href || '';
+  if (/captcha-delivery|datadome/i.test(html) || /captcha-delivery/i.test(href)) {
+    return {
+      item, product, url: location.href,
+      catalog_found: false, addable: false, inserted: false, clicked: false,
+      changed_after_click: false, button_label: '', visible_text: '',
+      blocked_by: 'anti_bot_challenge',
+      error: 'Courses U bloque la page (anti-bot); ajout panier non exécuté.',
+    };
+  }
+  const waitFor = async (fn, tries) => {
+    for (let i = 0; i < tries; i += 1) {
+      const value = fn();
+      if (value) return value;
+      await sleep(250);
+    }
+    return null;
+  };
+  // Bandeau cookies : il masque la fiche produit et le bouton d'ajout.
+  const refuse = Array.from(document.querySelectorAll('button'))
+    .find((b) => /tout refuser/i.test(b.innerText || ''));
+  if (refuse) { refuse.click(); await sleep(1000); }
+  const cont = Array.from(document.querySelectorAll('button'))
+    .find((b) => /^continuer$/i.test((b.innerText || '').trim()));
+  if (cont) { cont.click(); await sleep(600); }
+  await waitFor(() => document.querySelector('h1')?.innerText, 24);
+  await waitFor(
+    () => Array.from(document.querySelectorAll('button')).some(
+      (b) => /tout ajouter|ajouter au panier/i.test(b.innerText || '')
+    ),
+    20
+  );
+  const wantedTokens = wanted.split(/[^a-z0-9]+/).filter((token) => token.length >= 3);
+  const pageText = norm(document.body?.innerText || '');
+  // La grille de résultats /recherche ne porte AUCUN bouton d'ajout : seul le
+  // PDP (/p/<slug>) expose « Tout ajouter au panier ». On marque donc le
+  // produit trouvé dès que son libellé est sur la page, et l'ajoutabilité sur
+  // la présence du bouton PDP.
+  const title = (document.querySelector('h1')?.innerText || document.title || '').replace(/\s+/g, ' ').trim();
+  const titleMatches = wantedTokens.length > 0 && wantedTokens.some((token) => norm(title).includes(token));
+  const catalogFound = Boolean(titleMatches || (wanted && pageText.includes(wanted)));
+  const controls = Array.from(document.querySelectorAll(
+    'button.pdp-ideal-addtocart-button, button, input[type=submit]'
+  ));
+  const addButton = controls.find((el) => {
+    const label = [el.innerText, el.textContent, el.getAttribute?.('aria-label'), el.getAttribute?.('value')]
+      .filter(Boolean).join(' ');
+    if (el.disabled || el.getAttribute?.('aria-disabled') === 'true') return false;
+    if (/supprimer|retirer|vider|moins/i.test(label)) return false;
+    if (/paiement|payer|commande|commander|valider|checkout/i.test(label)) return false;
+    // « Tout ajouter à nouveau » quand le produit est déjà au panier.
+    return /tout ajouter|ajouter au panier/i.test(label);
+  });
+  const addable = Boolean(addButton);
+  // Le panier invité n'existe pas chez Super U : sans session, le clic ouvre une
+  // demande de connexion et le mini-panier reste à « (0 articles) ». Lire le
+  // compteur évite d'annoncer une insertion qui n'a pas eu lieu.
+  const cartCount = () => {
+    const text = document.querySelector('.mini-cart-header-text')?.innerText || '';
+    const match = text.match(/\((\d+)\s*articles?\)/i);
+    return match ? Number(match[1]) : null;
+  };
+  const beforeCount = cartCount();
+  let clicked = false;
+  let error = null;
+  if (addable && !dryRun) {
+    try {
+      addButton.scrollIntoView({ block: 'center', inline: 'center' });
+      await sleep(150);
+      addButton.click();
+      clicked = true;
+      await sleep(2500);
+    } catch (err) {
+      error = err?.message || String(err);
+    }
+  }
+  const afterCount = cartCount();
+  const countsKnown = beforeCount !== null && afterCount !== null;
+  const changed = countsKnown && afterCount > beforeCount;
+  const loginBlocked = clicked && !changed
+    && /se connecter|connectez-vous|identifiez-vous|connexion/i.test(document.body?.innerText || '');
+  if (loginBlocked && !error) {
+    error = 'Super U exige une session connectée : le panier invité ne persiste pas.';
+  }
   return {
     item, product, url: location.href,
     catalog_found: catalogFound,
     addable,
-    inserted: clicked && !error,
+    // Un clic sans hausse du compteur panier n'est pas une insertion prouvée.
+    inserted: clicked && !error && changed,
     clicked,
-    changed_after_click: beforeCartText !== afterCartText,
+    changed_after_click: changed,
+    cart_count_before: beforeCount,
+    cart_count_after: afterCount,
+    blocked_by: loginBlocked ? 'login_required' : null,
     button_label: addButton ? (addButton.getAttribute?.('aria-label') || addButton.innerText || '').trim() : '',
-    visible_text: visibleText.slice(0, 500),
+    visible_text: (document.body?.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 500),
     error,
   };
 }
@@ -844,7 +1494,17 @@ async ({ item, product, quantity, dryRun }) => {
     .trim()
     .toLowerCase();
   const wanted = norm(product || item);
-  const challenge = /datadome|captcha|geo-?block/i.test(document.documentElement?.outerHTML || '');
+  // Le SDK DataDome est présent sur TOUTES les pages Carrefour : sa simple
+  // présence dans le HTML n'est pas un challenge. On ne bloque que sur un
+  // signal réel (URL/iframe DataDome, page « accès refusé », texte anti-robot).
+  const challenge = (() => {
+    const href = location.href || '';
+    const body = (document.body?.innerText || '').slice(0, 4000);
+    const title = document.title || '';
+    return /captcha-delivery\.com|geo\.captcha|ct\.captcha/i.test(href)
+      || /acc[eè]s (refus|bloqu)|verify (you are|that you are) (a )?human|v[ée]rifiez que vous [eê]tes (un )?humain|unusual traffic/i.test(title + ' ' + body)
+      || Boolean(document.querySelector('iframe[src*=captcha-delivery], #datadome-captcha, .datadome-captcha, [id*=dd-captcha]'));
+  })();
   if (challenge) {
     return {
       item, product, url: location.href,

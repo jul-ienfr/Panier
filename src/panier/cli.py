@@ -4,6 +4,9 @@ import contextlib
 import inspect
 import io
 import json
+import os
+import re
+import time
 from collections.abc import Callable
 from dataclasses import asdict as _dc_asdict
 from datetime import UTC, datetime
@@ -29,10 +32,14 @@ from panier.cart import (
     CARREFOUR_CART_REMOVE_EVAL_JS,
     CART_ADD_EVAL_JS,
     CART_REMOVE_EVAL_JS,
+    INTERMARCHE_CART_ADD_EVAL_JS,
+    INTERMARCHE_CART_REMOVE_EVAL_JS,
+    SUPERU_CART_ADD_EVAL_JS,
     CartLine,
     CartRun,
     cart_items_b64_param,
     cart_items_json_param,
+    cart_lines_from_basket,
     cart_lines_from_recommendation,
     cart_run_path,
     cart_status_expression,
@@ -80,10 +87,12 @@ from panier.household import (
     HouseholdError,
     HouseholdProfile,
     active_household_name,
+    apply_store_urls_to_environ,
     household_path,
     list_households,
     load_active_household,
     load_household,
+    resolve_drive_profile,
     resolve_profile_file,
     save_household,
     set_active_household,
@@ -314,6 +323,20 @@ def read_shopping_items(path: Path) -> list[ShoppingItem]:
     return [ShoppingItem.model_validate(item) for item in data.get("items", [])]
 
 
+def _resolve_collect_items(
+    shopping_list: Path | None, items_text: str | None
+) -> list[ShoppingItem]:
+    """Items de collecte : fichier YAML, ou liste inline `--items a,b,c`."""
+    inline = [part.strip() for part in (items_text or "").split(",") if part.strip()]
+    if inline and shopping_list is not None:
+        raise typer.BadParameter("Choisis soit le fichier YAML soit --items, pas les deux.")
+    if inline:
+        return [ShoppingItem(name=name) for name in inline]
+    if shopping_list is None:
+        raise typer.BadParameter("Fournir un fichier liste de courses ou --items a,b,c.")
+    return read_shopping_items(shopping_list)
+
+
 def offers_for_requested_items(
     items: list[ShoppingItem], offers: list[StoreOffer]
 ) -> list[StoreOffer]:
@@ -410,6 +433,12 @@ def recipes_to_shopping_payload(items: list[ShoppingItem]) -> dict[str, list[dic
     return {"items": [item.model_dump(mode="json", exclude_none=True) for item in items]}
 
 
+# Enseignes dont l'ajout panier passe par l'eval JS directe, sans flow
+# enregistré dans `managed-memory/` : Courses U n'a aucun flow et sa grille de
+# recherche n'expose pas de bouton d'ajout (seul le PDP en a un).
+_JS_EVAL_CART_STORES = frozenset({"superu", "intermarche"})
+
+
 def cart_flow_name_for_drive(drive: str) -> str:
     normalized = normalize_name(drive)
     if normalized in {"auchan", "carrefour", "leclerc"}:
@@ -424,6 +453,25 @@ def cart_remove_flow_name_for_drive(drive: str) -> str:
     raise typer.BadParameter(f"Drive non supporté pour suppression panier : {drive}")
 
 
+def _eval_browser_js(
+    browser: ManagedBrowserClient, expression: str, *, reopen_url: str | None = None
+) -> object:
+    """Évalue du JS ; rouvre la session si le daemon l'a perdue.
+
+    Mesuré : un onglet peut expirer entre deux navigations, et le premier
+    `console_eval` lève alors « No session found » alors qu'une navigation
+    fraîche rouvre la session.
+    """
+    try:
+        return browser.console_eval(expression).data
+    except ManagedBrowserError as exc:
+        if reopen_url is None or "no session" not in str(exc).lower():
+            raise
+        browser.navigate(reopen_url)
+        time.sleep(2.0)
+        return browser.console_eval(expression).data
+
+
 def _cart_add_expression(line: CartLine, *, dry_run: bool) -> str:
     payload = {
         "item": line.item,
@@ -432,6 +480,16 @@ def _cart_add_expression(line: CartLine, *, dry_run: bool) -> str:
         "dryRun": dry_run,
     }
     return f"({CART_ADD_EVAL_JS})({json.dumps(payload, ensure_ascii=False)})"
+
+
+def _intermarche_cart_remove_expression(line: CartLine, *, dry_run: bool) -> str:
+    payload = {
+        "item": line.item,
+        "product": line.product,
+        "quantity": line.quantity,
+        "dryRun": dry_run,
+    }
+    return f"({INTERMARCHE_CART_REMOVE_EVAL_JS})({json.dumps(payload, ensure_ascii=False)})"
 
 
 def _cart_remove_expression(store: str, line: CartLine, *, dry_run: bool) -> str:
@@ -446,6 +504,26 @@ def _cart_remove_expression(store: str, line: CartLine, *, dry_run: bool) -> str
     if normalize_name(store) == "carrefour":
         return f"({CARREFOUR_CART_REMOVE_EVAL_JS})({json.dumps(payload, ensure_ascii=False)})"
     return f"({CART_REMOVE_EVAL_JS})({json.dumps(payload, ensure_ascii=False)})"
+
+
+def _intermarche_cart_add_expression(line: CartLine, *, dry_run: bool) -> str:
+    payload = {
+        "item": line.item,
+        "product": line.product,
+        "quantity": line.quantity,
+        "dryRun": dry_run,
+    }
+    return f"({INTERMARCHE_CART_ADD_EVAL_JS})({json.dumps(payload, ensure_ascii=False)})"
+
+
+def _superu_cart_add_expression(line: CartLine, *, dry_run: bool) -> str:
+    payload = {
+        "item": line.item,
+        "product": line.product,
+        "quantity": line.quantity,
+        "dryRun": dry_run,
+    }
+    return f"({SUPERU_CART_ADD_EVAL_JS})({json.dumps(payload, ensure_ascii=False)})"
 
 
 def _flow_payload_from_line_results(
@@ -553,7 +631,7 @@ def run_cart_flow_for_store(
         profile=managed_browser_profile_for_drive(profile, store),
         site=store,
     )
-    if dry_run:
+    if dry_run and normalize_name(store) not in _JS_EVAL_CART_STORES:
         return browser.flow_run(
             cart_flow_name_for_drive(store),
             params={
@@ -601,6 +679,10 @@ def run_cart_flow_for_store(
                 expression = (
                     f"({AUCHAN_CART_ADD_EVAL_JS})({json.dumps(payload, ensure_ascii=False)})"
                 )
+            elif normalize_name(store) == "superu":
+                expression = _superu_cart_add_expression(line, dry_run=dry_run)
+            elif normalize_name(store) == "intermarche":
+                expression = _intermarche_cart_add_expression(line, dry_run=dry_run)
             elif normalize_name(store) == "carrefour":
                 payload = {
                     "item": line.item,
@@ -613,14 +695,14 @@ def run_cart_flow_for_store(
                 )
             else:
                 expression = _cart_add_expression(line, dry_run=False)
-            raw_result = browser.console_eval(expression).data
-            value = raw_result.get("result", {}).get("value", raw_result)
+            raw_result = _eval_browser_js(browser, expression, reopen_url=target_url)
+            value = _unwrap_browser_payload(raw_result)
             line_result = value if isinstance(value, dict) else {"raw": value}
-            if (
-                line_result.get("catalog_found")
-                or line_result.get("addable")
-                or line_result.get("inserted")
-            ):
+            # `catalog_found` seul ne suffit pas : la fiche produit Carrefour
+            # affiche le bon libellé mais aucun bouton d'ajout (le drive se
+            # choisit sur la page magasin). Il faut donc essayer l'URL de
+            # recherche, qui porte les boutons « Ajouter le produit … au panier ».
+            if line_result.get("addable") or line_result.get("inserted"):
                 line_results.append(line_result)
                 break
             fallback_result = line_result
@@ -634,7 +716,169 @@ def run_cart_flow_for_store(
             )
     return BrowserCommandResult(
         action="flow",
-        data=_flow_payload_from_line_results(store, lines, line_results, dry_run=False),
+        # `dry_run` doit être propagé : un dry-run annoncé « live » ferait croire
+        # à une insertion qui n'a pas eu lieu (et inversement).
+        data=_flow_payload_from_line_results(store, lines, line_results, dry_run=dry_run),
+    )
+
+
+CARREFOUR_REMOVE_LINE_JS = r"""
+async ({ tokens, dryRun }) => {
+  const norm = (value) => String(value || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+  const panel = document.querySelector('.basket-panel__drawer, [class*="basket-panel__drawer"]');
+  if (!panel) return { found: false, removable: false, removed: false, error: 'drawer panier absent' };
+  const buttons = () => Array.from(panel.querySelectorAll('button'))
+    .filter((b) => /supprimer/i.test(b.getAttribute('aria-label') || ''));
+  const scored = buttons().map((b) => {
+    const text = norm((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || ''));
+    const hits = tokens.filter((token) => text.includes(token)).length;
+    return { button: b, hits, text };
+  }).sort((a, b) => b.hits - a.hits);
+  const best = scored.find((entry) => tokens.length > 0 && entry.hits === tokens.length) || null;
+  const before = buttons().length;
+  let clicked = false;
+  let error = null;
+  if (best && !dryRun) {
+    try {
+      best.button.click();
+      clicked = true;
+      await new Promise((r) => setTimeout(r, 1800));
+    } catch (err) {
+      error = err?.message || String(err);
+    }
+  }
+  const after = buttons().length;
+  return {
+    found: Boolean(best),
+    removable: Boolean(best),
+    removed: clicked && !error && after < before,
+    label: best ? (best.button.getAttribute('aria-label') || '') : '',
+    before,
+    after,
+    error,
+  };
+}
+"""
+
+
+CARREFOUR_OPEN_CART_JS = r"""
+async () => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const waitFor = async (fn, tries) => {
+    for (let i = 0; i < tries; i += 1) {
+      const value = fn();
+      if (value) return value;
+      await sleep(250);
+    }
+    return null;
+  };
+  const findBtn = () => {
+    const all = Array.from(document.querySelectorAll('a,button,[role=button]'));
+    return all.find((e) => /articles?/i.test(e.innerText || '') && /paniers?/i.test(e.innerText || ''))
+      || all.find((e) => /^(mon )?panier$/i.test((e.innerText || '').trim()))
+      || all.find((e) => /mon panier/i.test(e.getAttribute('aria-label') || ''));
+  };
+  const drawer = () => document.querySelector('.basket-panel__drawer, [class*="basket-panel__drawer"]');
+  if (drawer()) return { open: true, already: true };
+  // L'en-tête est hydraté en JS : cliquer trop tôt ne fait rien.
+  let btn = await waitFor(findBtn, 32);
+  if (!btn) return { open: false, error: 'bouton panier introuvable' };
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    btn.click();
+    const opened = await waitFor(drawer, 12);
+    if (opened) return { open: true, already: false };
+    btn = findBtn() || btn;
+  }
+  return { open: false, error: 'drawer panier non ouvert' };
+}
+"""
+
+
+def _carrefour_context_url(data_dir: Path | None) -> str:
+    from panier.drive import store_base_url
+
+    store_url = None
+    if data_dir is not None:
+        household = load_active_household(data_dir)
+        store_url = household.store_url_for("carrefour") if household else None
+    if not store_url:
+        store_url = store_base_url("carrefour")
+    return store_url or "https://www.carrefour.fr"
+
+
+def _carrefour_cart_remove_flow(
+    browser: ManagedBrowserClient,
+    store: str,
+    lines: list[CartLine],
+    *,
+    dry_run: bool,
+    data_dir: Path | None,
+) -> BrowserCommandResult:
+    """Retrait panier Carrefour dans le drawer de la page drive."""
+    try:
+        browser.checkpoint(f"before-live-cart-{store}-remove")
+    except Exception:
+        pass
+    browser.navigate(_carrefour_context_url(data_dir))
+    browser.console_eval(CARREFOUR_OPEN_CART_JS)
+    line_results: list[dict] = []
+    for line in lines:
+        tokens = [
+            token
+            for token in normalize_name(line.product or line.item).split()
+            if len(token) >= 3
+        ]
+        expression = f"({CARREFOUR_REMOVE_LINE_JS})({json.dumps({'tokens': tokens, 'dryRun': dry_run}, ensure_ascii=False)})"
+        raw = browser.console_eval(expression).data
+        value = _unwrap_browser_payload(raw)
+        row = value if isinstance(value, dict) else {"raw": value}
+        row.setdefault("catalog_found", row.get("found", False))
+        line_results.append(row)
+    return BrowserCommandResult(
+        action="flow",
+        data=_remove_payload_from_line_results(store, lines, line_results, dry_run=dry_run),
+    )
+
+
+def _intermarche_cart_remove_flow(
+    browser: ManagedBrowserClient, store: str, lines: list[CartLine], *, dry_run: bool
+) -> BrowserCommandResult:
+    """Retrait panier Intermarché dans le drawer, faute de page /panier."""
+    try:
+        browser.checkpoint(f"before-live-cart-{store}-remove")
+    except Exception:
+        pass
+    browser.navigate(INTERMARCHE_CART_PAGE)
+    opened = _unwrap_browser_payload(browser.console_eval(INTERMARCHE_OPEN_CART_JS).data)
+    if not isinstance(opened, dict) or not opened.get("open"):
+        reason = opened.get("error") if isinstance(opened, dict) else None
+        failed = [
+            {
+                "item": line.item,
+                "product": line.product,
+                "removable": False,
+                "removed": False,
+                "error": reason or "drawer panier non ouvert",
+            }
+            for line in lines
+        ]
+        return BrowserCommandResult(
+            action="flow",
+            data=_remove_payload_from_line_results(store, lines, failed, dry_run=dry_run),
+        )
+    line_results: list[dict] = []
+    for line in lines:
+        raw = browser.console_eval(_intermarche_cart_remove_expression(line, dry_run=dry_run)).data
+        value = _unwrap_browser_payload(raw)
+        line_results.append(value if isinstance(value, dict) else {"raw": value})
+    return BrowserCommandResult(
+        action="flow",
+        data=_remove_payload_from_line_results(store, lines, line_results, dry_run=dry_run),
     )
 
 
@@ -688,6 +932,12 @@ def run_cart_remove_flow_for_store(
         profile=managed_browser_profile_for_drive(profile, store),
         site=store,
     )
+    if normalize_name(store) == "intermarche":
+        return _intermarche_cart_remove_flow(browser, store, lines, dry_run=dry_run)
+    if normalize_name(store) == "carrefour":
+        return _carrefour_cart_remove_flow(browser, store, lines, dry_run=dry_run, data_dir=None)
+    if normalize_name(store) == "superu":
+        return _superu_cart_remove_flow(browser, store, lines, dry_run=dry_run)
     if dry_run:
         return browser.flow_run(
             cart_remove_flow_name_for_drive(store),
@@ -725,10 +975,12 @@ def run_cart_remove_flow_for_store(
         fallback_result: dict | None = None
         for target_url in target_urls:
             browser.navigate(target_url)
-            raw_result = browser.console_eval(
-                _cart_remove_expression(store, line, dry_run=False)
-            ).data
-            value = raw_result.get("result", {}).get("value", raw_result)
+            raw_result = _eval_browser_js(
+                browser,
+                _cart_remove_expression(store, line, dry_run=False),
+                reopen_url=target_url,
+            )
+            value = _unwrap_browser_payload(raw_result)
             line_result = value if isinstance(value, dict) else {"raw": value}
             if (
                 line_result.get("catalog_found")
@@ -764,6 +1016,26 @@ def echo_cart_plan(grouped_lines: dict[str, list[CartLine]], *, action: str = "a
         typer.echo(f"- {store}:")
         for line in lines:
             typer.echo(f"  - {line.product} x{line.quantity} ({line.item}) — {note}")
+
+
+def _unwrap_browser_payload(payload: object) -> dict:
+    """Déplie une réponse `console_eval` : `result.value`, sinon `result`.
+
+    Le wrapper renvoie deux formes : `{ok, success, result:{value:{…}}}` pour
+    les flows, et `{ok, success, result:{…}}` sans clé `value` pour le statut
+    panier. Lire `counts` au mauvais niveau affichait « Attendus: 0 » sur un
+    panier non vide — donc un statut faux, pas une absence de données.
+    """
+    if not isinstance(payload, dict):
+        return {}
+    inner = payload.get("result")
+    if isinstance(inner, dict):
+        value = inner.get("value")
+        if isinstance(value, dict):
+            return value
+        return inner
+    value = payload.get("value")
+    return value if isinstance(value, dict) else payload
 
 
 def cart_flow_value(result: BrowserCommandResult) -> dict:
@@ -830,12 +1102,47 @@ def echo_cart_flow_result(
         target = entry.get("item") or entry.get("product")
         reason = entry.get("error") or entry.get("blocked_by")
         typer.echo(f"  Blocage {target}: {reason}", err=True)
+    for entry in line_results:
+        if not isinstance(entry, dict) or not entry.get("already_in_cart"):
+            continue
+        target = entry.get("item") or entry.get("product")
+        qty = entry.get("cart_quantity_after")
+        typer.echo(
+            f"  Déjà au panier {target}: quantité déjà {qty}, aucun ajout supplémentaire."
+        )
     if value.get("requires_live_flow"):
         typer.echo(
             "  Attention: le clic réel d'ajout panier n'est pas encore "
             "appris/validé pour ce drive.",
             err=True,
         )
+
+
+def _echo_login_hint_if_blocked(store: str, value: dict, profile: str) -> None:
+    """Blocage `login_required` : dire où déclarer les identifiants."""
+    raw = value.get("line_results")
+    rows = raw if isinstance(raw, list) else []
+    blockers = {
+        row.get("blocked_by")
+        for row in rows
+        if isinstance(row, dict) and row.get("blocked_by")
+    }
+    mb_profile = managed_browser_profile_for_drive(profile, store)
+    if "anti_bot_challenge" in blockers and "login_required" not in blockers:
+        typer.echo(
+            f"  → {store}: challenge anti-bot sur le profil {mb_profile}. "
+            "Ouvre ce profil dans le Managed Browser et recharge la page pour le passer.",
+            err=True,
+        )
+        return
+    if "login_required" not in blockers:
+        return
+    typer.echo(
+        f"  → {store}: session non connectée. Déclare les identifiants dans pass "
+        f"(managed-browser/{mb_profile}/{normalize_name(store)}/username|password) "
+        "puis connecte le profil Managed Browser.",
+        err=True,
+    )
 
 
 def _persist_cart_run(
@@ -875,14 +1182,17 @@ def _run_cart_action(
     profile: str,
     browser_command: str | None,
     dry_run: bool,
+    quiet: bool = False,
+    data_dir: Path | None = None,
 ) -> dict[str, dict]:
     results: dict[str, dict] = {}
     for store, lines in grouped_lines.items():
+        store_profile = _drive_profile(data_dir, store, profile) if data_dir else profile
         if action == "remove":
             result = run_cart_remove_flow_for_store(
                 store,
                 lines,
-                profile=profile,
+                profile=store_profile,
                 browser_command=browser_command,
                 dry_run=dry_run,
             )
@@ -890,13 +1200,86 @@ def _run_cart_action(
             result = run_cart_flow_for_store(
                 store,
                 lines,
-                profile=profile,
+                profile=store_profile,
                 browser_command=browser_command,
                 dry_run=dry_run,
             )
-        echo_cart_flow_result(store, result, dry_run=dry_run, action=action)
+        if not quiet:
+            echo_cart_flow_result(store, result, dry_run=dry_run, action=action)
+            _echo_login_hint_if_blocked(store, cart_flow_value(result), store_profile)
         results[store] = cart_flow_value(result)
     return results
+
+
+# Redirections d'authentification rencontrées par les drives : Courses U part
+# sur `moncompte.magasins-u.com/wamlogininter`, Leclerc sur `Connexion.aspx`.
+_LOGIN_URL_RE = re.compile(
+    r"wamlogininter|/login|Connexion\.aspx|EspaceClient-Login|/authentification",
+    re.IGNORECASE,
+)
+
+
+def _carrefour_cart_status_via_drawer(
+    browser: ManagedBrowserClient, store: str, lines: list[CartLine], data_dir: Path | None
+) -> dict:
+    """Carrefour : le panier est un drawer sur la page drive.
+
+    On lit les libellés réels des boutons « Supprimer <produit> du panier » :
+    c'est stable, alors que le parsing de lignes du drawer tombait parfois sur
+    la page entière (60 « candidats » et 0 match malgré un article présent).
+    """
+    from panier.drive import store_base_url
+
+    store_url = None
+    if data_dir:
+        household = load_active_household(data_dir)
+        store_url = household.store_url_for(store)
+    if not store_url:
+        store_url = store_base_url(store)
+    if not store_url:
+        store_url = store_cart_url(store)
+    if not store_url:
+        raise typer.BadParameter(f"Drive non supporté pour lecture panier : {store}")
+
+    nav = browser.navigate(store_url)
+    landed = (getattr(nav, "data", None) or {}).get("url") or ""
+    if _LOGIN_URL_RE.search(landed):
+        return {
+            "ok": False,
+            "mode": "read_only_cart_status",
+            "store": store,
+            "url": landed or store_url,
+            "blocked_by": "login_required",
+            "message": "session non connectée : le panier réel n'est pas lisible",
+            "counts": {},
+            "actual_lines": [],
+            "expected_matches": [],
+        }
+
+    opened = _unwrap_browser_payload(browser.console_eval(CARREFOUR_OPEN_CART_JS).data)
+    if not isinstance(opened, dict) or not opened.get("open"):
+        return {
+            "ok": False,
+            "mode": "read_only_cart_status",
+            "store": store,
+            "url": landed or store_url,
+            "blocked_by": "cart_unavailable",
+            "message": (opened or {}).get("error", "drawer panier Carrefour non ouvert"),
+            "counts": {
+                "expected": len(lines),
+                "actual_candidates": 0,
+                "matched": 0,
+                "unmatched_expected": len(lines),
+            },
+            "actual_lines": [],
+            "expected_matches": [],
+        }
+
+    payload = _unwrap_browser_payload(browser.console_eval(CARREFOUR_CART_LABELS_JS).data)
+    labels = payload.get("labels") if isinstance(payload, dict) else []
+    return _status_from_labels(
+        store, lines, list(labels or []), landed or (payload or {}).get("url", "")
+    )
 
 
 def run_cart_status_for_store(
@@ -905,19 +1288,295 @@ def run_cart_status_for_store(
     *,
     profile: str,
     browser_command: str | None,
+    data_dir: Path | None = None,
 ) -> dict:
+    resolved = _drive_profile(data_dir, store, profile) if data_dir else profile
     browser = ManagedBrowserClient(
         command=browser_command,
-        profile=managed_browser_profile_for_drive(profile, store),
+        profile=managed_browser_profile_for_drive(resolved, store),
         site=store,
     )
+    normalized = normalize_name(store)
+    if normalized == "carrefour":
+        return _carrefour_cart_status_via_drawer(browser, store, lines, data_dir)
+    if normalized == "intermarche":
+        return _intermarche_cart_status(browser, store, lines)
+    if normalized == "superu":
+        return _superu_cart_status(browser, store, lines)
+
     cart_url = store_cart_url(store)
     if not cart_url:
         raise typer.BadParameter(f"Drive non supporté pour lecture panier : {store}")
-    browser.navigate(cart_url)
+    nav = browser.navigate(cart_url)
+    landed = (getattr(nav, "data", None) or {}).get("url") or ""
+    # Un panier qui redirige vers l'authentification n'est pas un panier vide :
+    # annoncer « Attendus 1 / Matchés 0 » sur une page de login est un statut
+    # faux, pas une absence de données (mesuré sur Courses U : /panier part sur
+    # wamlogininter).
+    if _LOGIN_URL_RE.search(landed) or _LOGIN_URL_RE.search(cart_url):
+        return {
+            "ok": False,
+            "mode": "read_only_cart_status",
+            "store": store,
+            "url": landed or cart_url,
+            "blocked_by": "login_required",
+            "message": "session non connectée : le panier réel n'est pas lisible",
+            "counts": {},
+            "actual_lines": [],
+            "expected_matches": [],
+        }
     raw_result = browser.console_eval(cart_status_expression(store, lines)).data
-    value = raw_result.get("result", {}).get("value", raw_result)
+    value = _unwrap_browser_payload(raw_result)
     return value if isinstance(value, dict) else {"raw": value}
+
+
+def _doctor_collection_probe(browser: ManagedBrowserClient, store: str, url: str) -> dict:
+    """Diagnostic de secours : panier non lisible, mais collecte peut-être OK.
+
+    Un doctor qui répond « drive non supporté » alors que `drive collect`
+    fonctionne envoie l'opérateur sur une fausse piste. On sonde donc le
+    catalogue, seul chemin utilisé par `drive basket`.
+    """
+    from panier.drive import _extract_items_with_retry
+
+    items = _extract_items_with_retry(browser, url, None)
+    sample: list[str] = []
+    for item in items:
+        title = str(item.get("title", ""))[:80]
+        if title and title not in sample:
+            sample.append(title)
+        if len(sample) == 5:
+            break
+    return {
+        "ok": bool(items),
+        "mode": "collection_probe",
+        "store": store,
+        "url": url,
+        "blocked_by": None if items else "no_items",
+        "message": (
+            f"{len(items)} produit(s) extraits"
+            if items
+            else "aucun produit extrait (anti-bot ou sélecteurs à revoir)"
+        ),
+        "items": len(items),
+        "sample": sample,
+    }
+
+
+INTERMARCHE_CART_PAGE = "https://www.intermarche.com/"
+
+INTERMARCHE_OPEN_CART_JS = r"""
+async () => {
+  const drawer = () => document.querySelector('dialog#mini-cart-id');
+  const findBtn = () => Array.from(document.querySelectorAll('button,[role=button]'))
+    .find((b) => (b.getAttribute('aria-label') || '').trim() === 'Panier');
+  const waitFor = async (fn, tries) => {
+    for (let i = 0; i < tries; i += 1) {
+      const value = fn();
+      if (value) return value;
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+    return null;
+  };
+  if (drawer()?.hasAttribute('open')) return { open: true, already: true };
+  // La page est hydratée en JS : cliquer avant les listeners ne fait rien.
+  let btn = findBtn();
+  if (!btn) btn = await waitFor(findBtn, 32);
+  if (!btn) return { open: false, error: 'bouton Panier introuvable' };
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    btn.click();
+    const opened = await waitFor(() => drawer()?.hasAttribute('open'), 12);
+    if (opened) return { open: true, already: false };
+    btn = findBtn() || btn;
+  }
+  return { open: false, error: 'drawer panier non ouvert' };
+}
+"""
+
+
+def _intermarche_cart_status(
+    browser: ManagedBrowserClient, store: str, lines: list[CartLine]
+) -> dict:
+    """Intermarché : le panier est un drawer, il n'existe pas d'URL /panier.
+
+    On ouvre la page d'accueil, on clique le bouton « Panier » de l'en-tête, puis
+    on lit les lignes du drawer. Sans ouverture réussie, on renvoie un statut
+    explicite (`cart_unavailable`) au lieu de compter 0 article.
+    """
+    nav = browser.navigate(INTERMARCHE_CART_PAGE)
+    landed = (getattr(nav, "data", None) or {}).get("url") or INTERMARCHE_CART_PAGE
+    opened = _unwrap_browser_payload(browser.console_eval(INTERMARCHE_OPEN_CART_JS).data)
+    if not isinstance(opened, dict) or not opened.get("open"):
+        reason = opened.get("error") if isinstance(opened, dict) else None
+        return {
+            "ok": False,
+            "mode": "read_only_cart_status",
+            "store": store,
+            "url": landed,
+            "blocked_by": "cart_unavailable",
+            "message": reason or "drawer panier Intermarché non ouvert",
+            "counts": {
+                "expected": len(lines),
+                "actual_candidates": 0,
+                "matched": 0,
+                "unmatched_expected": len(lines),
+            },
+            "actual_lines": [],
+            "expected_matches": [],
+        }
+    raw = browser.console_eval(cart_status_expression(store, lines)).data
+    value = _unwrap_browser_payload(raw)
+    return value if isinstance(value, dict) else {"raw": value}
+
+
+SUPERU_CART_LABELS_JS = r"""
+() => ({
+  url: location.href,
+  labels: Array.from(document.querySelectorAll('button[aria-label^="Retirer une quantité de"]'))
+    .map((b) => (b.getAttribute('aria-label') || '').replace(/^Retirer une quantité de\s*/i, '').trim())
+    .filter(Boolean)
+})
+"""
+
+CARREFOUR_CART_LABELS_JS = r"""
+() => ({
+  url: location.href,
+  labels: Array.from(document.querySelectorAll('button[aria-label]'))
+    .map((b) => (b.getAttribute('aria-label') || ''))
+    .filter((label) => /^Supprimer .+ du panier$/i.test(label))
+    .map((label) => label.replace(/^Supprimer\s+/i, '').replace(/\s+du panier$/i, '').trim())
+    .filter(Boolean)
+})
+"""
+
+SUPERU_REMOVE_LINE_JS = r"""
+async ({ tokens, dryRun }) => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const norm = (value) => String(value || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+  const rows = () => Array.from(document.querySelectorAll('.cart-row, [class*="cart-row"], [class*="product-tile"]'));
+  const matchRow = () => rows().find((row) => {
+    const dec = row.querySelector('button[aria-label^="Retirer une quantité de"]');
+    const text = norm((dec?.getAttribute('aria-label') || '') + ' ' + (row.innerText || ''));
+    return tokens.length > 0 && tokens.every((token) => text.includes(token));
+  });
+  const row = matchRow();
+  if (!row) return { found: false, removable: false, removed: false, error: 'ligne introuvable' };
+  // Le bouton « Supprimer le produit » retire la ligne ; décrémenter la
+  // quantité ne persiste pas sur /panier (mesuré : 2 clics = ligne toujours là).
+  const del = Array.from(row.querySelectorAll('button, a, [role=button], span'))
+    .find((el) => /supprimer le produit/i.test((el.innerText || '').trim())
+      || /supprimer le produit/i.test(el.getAttribute('aria-label') || ''));
+  if (!del) return { found: true, removable: false, removed: false, error: 'bouton supprimer introuvable' };
+  if (dryRun) return { found: true, removable: true, removed: false, clicks: 0 };
+  const target = del.closest('button, a, [role=button]') || del;
+  target.click();
+  await sleep(2500);
+  rows().forEach(() => {});
+  const still = matchRow();
+  return { found: true, removable: true, removed: !still, clicks: 1, error: null };
+}
+"""
+
+
+def _status_from_labels(
+    store: str, lines: list[CartLine], labels: list[str], url: str, blocked_by: str | None = None
+) -> dict:
+    """Statut panier à partir des libellés d'articles réellement présents."""
+    actual_lines = [{"text": label[:280], "quantity": None} for label in labels]
+    expected_matches: list[dict] = []
+    for index, line in enumerate(lines):
+        wanted = [t for t in normalize_name(line.product or line.item).split() if len(t) >= 3]
+        best: tuple[float, int | None, list[str]] = (0.0, None, [])
+        for actual_index, label in enumerate(labels):
+            text = normalize_name(label)
+            hits = [token for token in wanted if token in text]
+            score = len(hits) / len(wanted) if wanted else 0.0
+            if score > best[0]:
+                best = (score, actual_index, hits)
+        score, actual_index, hits = best
+        confidence = "none" if score == 0 else "high" if score >= 0.75 else "low"
+        expected_matches.append(
+            {
+                "expected_index": index,
+                "item": line.item,
+                "product": line.product,
+                "expected_quantity": line.quantity,
+                "matched": score > 0,
+                "confidence": confidence,
+                "actual_index": actual_index if score > 0 else None,
+                "actual_quantity": None,
+                "matched_tokens": hits,
+            }
+        )
+    matched = sum(1 for match in expected_matches if match["matched"])
+    return {
+        "ok": blocked_by is None,
+        "mode": "read_only_cart_status",
+        "store": store,
+        "url": url,
+        "blocked_by": blocked_by,
+        "counts": {
+            "expected": len(lines),
+            "actual_candidates": len(actual_lines),
+            "matched": matched,
+            "unmatched_expected": len(lines) - matched,
+        },
+        "actual_lines": actual_lines,
+        "expected_matches": expected_matches,
+    }
+
+
+def _superu_cart_status(
+    browser: ManagedBrowserClient, store: str, lines: list[CartLine]
+) -> dict:
+    nav = browser.navigate("https://www.coursesu.com/panier")
+    landed = (getattr(nav, "data", None) or {}).get("url") or ""
+    if _LOGIN_URL_RE.search(landed):
+        return {
+            "ok": False,
+            "mode": "read_only_cart_status",
+            "store": store,
+            "url": landed,
+            "blocked_by": "login_required",
+            "message": "session non connectée : le panier réel n'est pas lisible",
+            "counts": {},
+            "actual_lines": [],
+            "expected_matches": [],
+        }
+    payload = _unwrap_browser_payload(browser.console_eval(SUPERU_CART_LABELS_JS).data)
+    labels = payload.get("labels") if isinstance(payload, dict) else []
+    return _status_from_labels(store, lines, list(labels or []), landed or payload.get("url", ""))
+
+
+def _superu_cart_remove_flow(
+    browser: ManagedBrowserClient, store: str, lines: list[CartLine], *, dry_run: bool
+) -> BrowserCommandResult:
+    try:
+        browser.checkpoint(f"before-live-cart-{store}-remove")
+    except Exception:
+        pass
+    browser.navigate("https://www.coursesu.com/panier")
+    line_results: list[dict] = []
+    for line in lines:
+        tokens = [t for t in normalize_name(line.product or line.item).split() if len(t) >= 3]
+        expression = (
+            f"({SUPERU_REMOVE_LINE_JS})"
+            f"({json.dumps({'tokens': tokens, 'dryRun': dry_run}, ensure_ascii=False)})"
+        )
+        raw = browser.console_eval(expression).data
+        value = _unwrap_browser_payload(raw)
+        row = value if isinstance(value, dict) else {"raw": value}
+        row.setdefault("catalog_found", row.get("found", False))
+        line_results.append(row)
+    return BrowserCommandResult(
+        action="flow",
+        data=_remove_payload_from_line_results(store, lines, line_results, dry_run=dry_run),
+    )
 
 
 def _echo_cart_status(store: str, status: dict) -> None:
@@ -925,11 +1584,16 @@ def _echo_cart_status(store: str, status: dict) -> None:
     counts: dict = raw_counts if isinstance(raw_counts, dict) else {}
     typer.echo(f"État panier {store} (read-only).")
     typer.echo(f"  URL: {status.get('url', '')}")
+    blocked = status.get("blocked_by")
+    if blocked:
+        # Des compteurs à 0 sur une page de login/erreur ne sont pas un panier
+        # vide : les afficher serait un statut faux.
+        reason = status.get("message") or blocked
+        typer.echo(f"  Panier réel illisible: {reason} ({blocked})", err=True)
+        return
     typer.echo(f"  Attendus: {counts.get('expected', 0)}")
     typer.echo(f"  Candidats panier: {counts.get('actual_candidates', 0)}")
     typer.echo(f"  Matchés: {counts.get('matched', 0)}")
-    if status.get("blocked_by"):
-        typer.echo(f"  Blocage: {status.get('blocked_by')}", err=True)
 
 
 def _echo_cart_sync_diff(store: str, diff: dict) -> None:
@@ -961,6 +1625,7 @@ def _store_worker(
     max_results: int,
     catalog: ProductCatalog | None,
     bucket: dict[str, list[StoreOffer]] | None = None,
+    data_dir: Path | None = None,
 ) -> Callable[[str], list[StoreOffer]]:
     """Worker d'un store : client isolé (profil par store) + collecte séquentielle.
 
@@ -969,7 +1634,10 @@ def _store_worker(
     """
 
     def worker(drive: str) -> list[StoreOffer]:
-        resolved_profile = managed_browser_profile_for_drive(drives_profile, drive)
+        base_profile = (
+            _drive_profile(data_dir, drive, drives_profile) if data_dir else drives_profile
+        )
+        resolved_profile = managed_browser_profile_for_drive(base_profile, drive)
         browser = ManagedBrowserClient(
             command=browser_command, profile=resolved_profile, site=drive
         )
@@ -1077,12 +1745,15 @@ def collect_offers_for_drives(
     browser_command: str | None,
     max_results: int,
     catalog: ProductCatalog | None = None,
+    data_dir: Path | None = None,
 ) -> tuple[list[StoreOffer], bool]:
     """Collecte parallélisée entre stores (un worker par store), sans cache."""
     unique_drives = dedupe_drives(drives)
     timeout_seconds = resolve_collect_timeout_seconds()
     bucket: dict[str, list[StoreOffer]] = {}
-    worker = _store_worker(items, profile, browser_command, max_results, catalog, bucket)
+    worker = _store_worker(
+        items, profile, browser_command, max_results, catalog, bucket, data_dir=data_dir
+    )
     _, statuses, errors = collect_offers_parallel(unique_drives, worker)
     aggregated: list[StoreOffer] = []
     for drive in unique_drives:
@@ -1149,7 +1820,9 @@ def collect_offers_with_cache(
             pending.append(drive)
 
     bucket: dict[str, list[StoreOffer]] = {}
-    worker = _store_worker(items, profile, browser_command, max_results, catalog, bucket)
+    worker = _store_worker(
+        items, profile, browser_command, max_results, catalog, bucket, data_dir=data_dir
+    )
     _, statuses, errors = collect_offers_parallel(pending, worker, timeout_seconds=timeout_seconds)
 
     aggregated: list[StoreOffer] = []
@@ -2139,6 +2812,7 @@ def doctor_drive(
     browser_command: Annotated[str | None, typer.Option("--browser-command")] = None,
     output_format: OutputFormat = "text",
 ) -> None:
+    _activate_store_urls(Path(os.environ.get("PANIER_DATA_DIR", str(DEFAULT_DATA_DIR))))
     _json_dd = normalize_output_format(output_format) == "json"
     normalized = normalize_name(store)
     browser = ManagedBrowserClient(
@@ -2159,6 +2833,11 @@ def doctor_drive(
             profile=profile,
             browser_command=browser_command,
         )
+    except typer.BadParameter:
+        # Panier non lisible (pas de page /panier stable) ≠ drive inutilisable :
+        # la collecte peut très bien fonctionner (Intermarché). Diagnostiquer le
+        # chemin réellement utilisé par `drive basket`.
+        status = _doctor_collection_probe(browser, normalized, url)
     except ManagedBrowserError as exc:
         typer.echo(f"Managed Browser indisponible: {exc}", err=True)
         raise typer.Exit(1) from exc
@@ -2172,7 +2851,12 @@ def doctor_drive(
             }
         )
         return
-    _echo_cart_status(normalized, status)
+    if status.get("mode") == "collection_probe":
+        typer.echo(f"Collecte {normalized}: {status.get('message', '')}")
+        for title in status.get("sample", []):
+            typer.echo(f"  - {title}")
+    else:
+        _echo_cart_status(normalized, status)
     if normalized == "leclerc" and status.get("blocked_by"):
         typer.echo(
             "Leclerc: session/drive bloqué par anti-bot; ajout panier live non validable.", err=True
@@ -2203,12 +2887,82 @@ def _format_split_thresholds(eur: float | None, percent: float | None) -> str:
     return f"{eur_text} et {percent_text}"
 
 
+def _activate_store_urls(data_dir: Path) -> list[str]:
+    """Ancre magasin du foyer actif → variables d'environnement du process.
+
+    Les fonctions de collecte (`drive_search_url`, `store_search_url`,
+    `drive_store_url_for_profile`) n'ont pas accès au foyer et lisent
+    `PANIER_<STORE>_STORE_URL`. Sans ce pont, le magasin du profil n'atteint
+    jamais la collecte : deux chemins (CLI vs addon) collectent deux magasins,
+    et un profil mobile garde l'ancre de la zone précédente.
+    """
+    household = load_active_household(data_dir)
+    return apply_store_urls_to_environ(household)
+
+
+def _drive_profile(data_dir: Path, store: str, explicit: str | None) -> str:
+    """Profil Managed Browser pour une enseigne, résolu depuis le foyer actif."""
+    household = load_active_household(data_dir)
+    return resolve_drive_profile(household, store, explicit)
+
+
+def _password_store_dir() -> Path:
+    raw = str(os.environ.get("PASSWORD_STORE_DIR", "")).strip()
+    return Path(raw).expanduser() if raw else Path("~/.password-store").expanduser()
+
+
+# Enseignes dont le CLI sait réellement pousser un panier : flow enregistré
+# (`add-cart-<store>`) ou eval JS dédiée. Toute autre enseigne collecte mais ne
+# commande pas — le dire côté UI, pas après l'échec.
+_CART_CAPABLE_STORES = frozenset({"leclerc", "auchan", "carrefour", "superu"})
+_CART_CAPABILITIES = frozenset({"flow", "js_eval"})
+
+
+def _cart_add_capability(store: str) -> str:
+    """Comment cette enseigne sait ajouter au panier, ou `unsupported`."""
+    normalized = normalize_name(store)
+    if normalized in _JS_EVAL_CART_STORES:
+        return "js_eval"
+    if normalized in _CART_CAPABLE_STORES:
+        return "flow"
+    return "unsupported"
+
+
+def _account_credentials_present(mb_profile: str, store: str) -> bool:
+    """Identifiants `pass` déclarés pour ce profil/enseigne (fichier présent)."""
+    base = _password_store_dir() / "managed-browser" / mb_profile / normalize_name(store)
+    return any((base / f"{field}.gpg").exists() for field in ("username", "password"))
+
+
 def _echo_household_meta(household: HouseholdProfile) -> None:
     typer.echo(f"Foyer: {household.name}")
     if household.display_name:
         typer.echo(f"  Nom affiché: {household.display_name}")
     if household.geo_zone:
-        typer.echo(f"  Zone géographique: {household.geo_zone}")
+        radius = (
+            f" (rayon {household.geo_radius_km:g} km)"
+            if household.geo_radius_km is not None
+            else ""
+        )
+        typer.echo(f"  Zone géographique: {household.geo_zone}{radius}")
+    if household.store_urls:
+        typer.echo(
+            "  Magasins ancrés: "
+            + ", ".join(f"{store}={url}" for store, url in sorted(household.store_urls.items()))
+        )
+    if household.store_min_order_eur:
+        typer.echo(
+            "  Minimums de commande: "
+            + ", ".join(
+                f"{store}={amount:g} €"
+                for store, amount in sorted(household.store_min_order_eur.items())
+            )
+        )
+    if household.drive_accounts:
+        typer.echo(
+            "  Comptes drive: "
+            + ", ".join(f"{store}={mb}" for store, mb in sorted(household.drive_accounts.items()))
+        )
     enabled = sorted(household.enabled_stores())
     disabled = sorted(household.disabled_stores())
     unknown = sorted(set(household.stores) - set(enabled) - set(disabled))
@@ -2394,6 +3148,91 @@ def profile_remove(
     typer.echo(f"Foyer supprimé : {slug}")
 
 
+@profile_app.command("accounts")
+def profile_accounts(
+    name: Annotated[
+        str | None,
+        typer.Argument(help="Foyer à inspecter (défaut : foyer actif)"),
+    ] = None,
+    data_dir: Annotated[Path, typer.Option("--data-dir")] = DEFAULT_DATA_DIR,
+    output_format: OutputFormat = "text",
+) -> None:
+    """Comptes drive d'un foyer : enseigne -> profil Managed Browser.
+
+    Affiche pour chaque compte déclaré si les identifiants `pass` sont présents
+    et si le profil navigateur existe sur disque. Un foyer = une identité ;
+    deux foyers ne partagent jamais la même session.
+    """
+    target = name or active_household_name(data_dir)
+    if target is None:
+        raise typer.BadParameter(
+            "aucun foyer actif ; précisez un nom ou activez un foyer (profile use)."
+        )
+    try:
+        household = load_household(data_dir, target)
+    except HouseholdError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    registered: set[str] = set()
+    try:
+        from managed_browser_client import ManagedBrowserClient as _SdkClient
+
+        listed = _SdkClient(
+            os.environ.get("PANIER_MANAGED_BROWSER_URL", "http://127.0.0.1:9377"),
+            user_agent="panier-drive-cli",
+        ).profiles_list()
+        entries = listed.get("profiles") if isinstance(listed, dict) else listed
+        registered = {
+            str(entry.get("profile"))
+            for entry in (entries or [])
+            if isinstance(entry, dict) and entry.get("profile")
+        }
+    except Exception:
+        registered = set()
+    rows = []
+    for store in sorted(
+        set(household.drive_accounts) | household.enabled_stores() | set(household.store_urls)
+    ):
+        declared = household.drive_accounts.get(store)
+        mb_profile = resolve_drive_profile(household, store)
+        capability = _cart_add_capability(store)
+        rows.append(
+            {
+                "store": store,
+                "managed_browser_profile": mb_profile,
+                "declared": declared is not None,
+                "credentials": _account_credentials_present(mb_profile, store),
+                # Le profil compte s'il est enregistré côté Managed Browser ; le
+                # dossier sur disque n'existe qu'après la première ouverture.
+                "browser_profile": mb_profile in registered,
+                "min_order_eur": household.min_order_for(store),
+                "store_url": household.store_url_for(store),
+                # Capacité réelle du CLI pour cette enseigne : sans ça l'UI laisse
+                # cliquer « Envoyer au panier » et l'utilisateur découvre après
+                # coup que le flux n'existe pas ou qu'il n'y a pas de compte.
+                "cart_add": capability,
+                # « unsupported » est une chaîne non vide : comparer la valeur au
+                # set, sinon une enseigne sans flux s'annonce prête à commander.
+                "ready_to_order": capability in _CART_CAPABILITIES
+                and _account_credentials_present(mb_profile, store),
+            }
+        )
+    if normalize_output_format(output_format) == "json":
+        echo_json({"household": household.name, "accounts": rows})
+        return
+    typer.echo(f"Comptes drive — foyer {household.name}")
+    if not rows:
+        typer.echo("  Aucun compte déclaré.")
+        return
+    for row in rows:
+        state = "identifiants OK" if row["credentials"] else "identifiants absents"
+        browser = "profil MB enregistré" if row["browser_profile"] else "profil MB absent"
+        source = "déclaré" if row["declared"] else "convention"
+        typer.echo(
+            f"  {row['store']:12} -> {row['managed_browser_profile']:28} "
+            f"[{source}] {state}, {browser}"
+        )
+
+
 @profile_app.command("set")
 def profile_set(
     name: Annotated[
@@ -2402,6 +3241,46 @@ def profile_set(
     ] = None,
     display_name: Annotated[str | None, typer.Option("--display-name")] = None,
     geo_zone: Annotated[str | None, typer.Option("--geo-zone")] = None,
+    geo_radius: Annotated[
+        float | None,
+        typer.Option("--geo-radius", min=0.5, max=100, help="Rayon de zone en km"),
+    ] = None,
+    store_account: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--store-account",
+            help="Compte drive du foyer, format enseigne=profil Managed Browser (répétable)",
+        ),
+    ] = None,
+    remove_store_account: Annotated[
+        list[str] | None,
+        typer.Option("--remove-store-account", help="Retirer le compte d'une enseigne (répétable)"),
+    ] = None,
+    clear_drive_accounts: Annotated[
+        bool, typer.Option("--clear-drive-accounts", help="Effacer tous les comptes drive du foyer")
+    ] = False,
+    store_min_order: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--store-min-order",
+            help="Minimum de commande, format enseigne=montant (répétable)",
+        ),
+    ] = None,
+    remove_store_min_order: Annotated[
+        list[str] | None,
+        typer.Option("--remove-store-min-order", help="Retirer le minimum d'une enseigne"),
+    ] = None,
+    store_url: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--store-url",
+            help="Magasin du profil, format enseigne=URL (répétable) — ancre la collecte",
+        ),
+    ] = None,
+    remove_store_url: Annotated[
+        list[str] | None,
+        typer.Option("--remove-store-url", help="Retirer l'ancre magasin d'une enseigne"),
+    ] = None,
     enable_store: Annotated[list[str] | None, typer.Option("--enable-store")] = None,
     disable_store: Annotated[list[str] | None, typer.Option("--disable-store")] = None,
     servings_per_meal: Annotated[int | None, typer.Option("--servings", min=1)] = None,
@@ -2449,6 +3328,53 @@ def profile_set(
         updates["geo_zone"] = geo_zone
     if clear_geo:
         updates["geo_zone"] = None
+    if geo_radius is not None:
+        updates["geo_radius_km"] = geo_radius
+    if clear_drive_accounts:
+        updates["drive_accounts"] = {}
+    if store_url or remove_store_url:
+        urls = dict(household.store_urls)
+        for item in store_url or []:
+            if "=" not in item:
+                raise typer.BadParameter(f"--store-url attend enseigne=URL, reçu {item!r}")
+            store_key_text, url_text = item.split("=", 1)
+            key = normalize_name(store_key_text).replace(" ", "")
+            cleaned = url_text.strip().rstrip("/")
+            if not key or not cleaned.startswith(("http://", "https://")):
+                raise typer.BadParameter(f"--store-url invalide : {item!r}")
+            urls[key] = cleaned
+        for store_key_text in remove_store_url or []:
+            urls.pop(normalize_name(store_key_text).replace(" ", ""), None)
+        updates["store_urls"] = urls
+    if store_min_order or remove_store_min_order:
+        minimums = dict(household.store_min_order_eur)
+        for item in store_min_order or []:
+            if "=" not in item:
+                raise typer.BadParameter(
+                    f"--store-min-order attend enseigne=montant, reçu {item!r}"
+                )
+            store_key_text, amount_text = item.split("=", 1)
+            try:
+                minimums[normalize_name(store_key_text).replace(" ", "")] = float(
+                    amount_text.replace(",", ".")
+                )
+            except ValueError as exc:
+                raise typer.BadParameter(f"--store-min-order invalide : {item!r}") from exc
+        for store_key_text in remove_store_min_order or []:
+            minimums.pop(normalize_name(store_key_text).replace(" ", ""), None)
+        updates["store_min_order_eur"] = minimums
+    if store_account or remove_store_account:
+        accounts = dict(household.drive_accounts)
+        for item in store_account or []:
+            if "=" not in item:
+                raise typer.BadParameter(f"--store-account attend enseigne=profil, reçu {item!r}")
+            store_key, mb_profile = item.split("=", 1)
+            if not store_key.strip() or not mb_profile.strip():
+                raise typer.BadParameter(f"--store-account invalide : {item!r}")
+            accounts[normalize_name(store_key)] = mb_profile.strip()
+        for store_key in remove_store_account or []:
+            accounts.pop(normalize_name(store_key), None)
+        updates["drive_accounts"] = accounts
     if servings_per_meal is not None:
         updates["servings_per_meal"] = servings_per_meal
     if budget_max_eur is not None:
@@ -3019,7 +3945,13 @@ def shopping_from_recipe(
     data_dir: Annotated[Path, typer.Option("--data-dir")] = DEFAULT_DATA_DIR,
     output_format: OutputFormat = "text",
     prices: Annotated[Path | None, typer.Option("--prices", help="YAML: offers: [...]")] = None,
-    mode: Annotated[PriceMode, typer.Option("--mode")] = PriceMode.HYBRID,
+    mode: Annotated[
+        PriceMode,
+        typer.Option(
+            "--mode",
+            help="Stratégie prix : simple (prix payé), economic (prix/kg), hybrid (défaut)",
+        ),
+    ] = PriceMode.HYBRID,
     max_stores: Annotated[int, typer.Option("--max-stores", min=1)] = 2,
     compare_by: Annotated[str, typer.Option("--compare-by")] = "price",
 ) -> None:
@@ -3100,6 +4032,26 @@ def _apply_store_toggles(
     return updated
 
 
+def _echo_profile_hint(detail: str, profile: str) -> None:
+    """Erreur de profil Managed Browser : afficher le correctif concret."""
+    lowered = detail.lower()
+    if "unknown managed_browser profile" not in lowered and "http 404" not in lowered:
+        return
+    typer.echo(
+        f"→ profil « {profile} » absent côté daemon : crée-le "
+        "(POST /managed/profiles/ensure) ou passe --profile <profil existant> "
+        "(courses, courses-auchan, courses-carrefour, courses-intermarche, courses-superu).",
+        err=True,
+    )
+
+
+def _default_drive(data_dir: Path) -> str:
+    """Premier drive actif du foyer, sinon leclerc (compat historique)."""
+    household = load_active_household(data_dir)
+    enabled = sorted(household.enabled_stores()) if household is not None else []
+    return enabled[0] if enabled else "leclerc"
+
+
 @drive_app.command("select")
 def drive_select(
     enable: Annotated[
@@ -3137,11 +4089,19 @@ def drive_select(
 
 @drive_app.command("zone")
 def drive_zone_command(
-    query: Annotated[str, typer.Argument(help="Code postal ou ville (ex. 83440, Montauroux)")],
+    query: Annotated[
+        str | None,
+        typer.Argument(help="Code postal ou ville (défaut : zone du foyer actif)"),
+    ] = None,
     radius: Annotated[
-        float,
-        typer.Option("--radius", min=0.5, max=MAX_RADIUS_KM, help="Rayon de recherche en km"),
-    ] = DEFAULT_RADIUS_KM,
+        float | None,
+        typer.Option(
+            "--radius",
+            min=0.5,
+            max=MAX_RADIUS_KM,
+            help="Rayon de recherche en km (défaut : rayon du foyer, sinon 20)",
+        ),
+    ] = None,
     enable: Annotated[
         list[str] | None,
         typer.Option("--enable", help="Enseigne à activer dans le foyer (répétable)"),
@@ -3150,18 +4110,39 @@ def drive_zone_command(
         list[str] | None,
         typer.Option("--disable", help="Enseigne à désactiver dans le foyer (répétable)"),
     ] = None,
+    show_all: Annotated[
+        bool,
+        typer.Option("--all", help="Afficher aussi les magasins hors panier (bruit)"),
+    ] = False,
     data_dir: Annotated[Path, typer.Option("--data-dir")] = DEFAULT_DATA_DIR,
     output_format: OutputFormat = "text",
 ) -> None:
+    """Découvre les drives d'une zone et met à jour la sélection du foyer."""
     household = _apply_store_toggles(
         data_dir,
         load_active_household(data_dir),
         enable=enable,
         disable=disable,
     )
+    resolved_query = (query or "").strip() or (household.geo_zone if household else "") or ""
+    if not resolved_query:
+        raise typer.BadParameter(
+            "aucune zone : fournir un code postal/ville ou renseigner la zone du foyer "
+            "(profile set --geo-zone)"
+        )
+    resolved_radius = (
+        radius
+        if radius is not None
+        else (
+            household.geo_radius_km if household and household.geo_radius_km else DEFAULT_RADIUS_KM
+        )
+    )
     try:
         zone = drive_zone(
-            query, radius_km=radius, household=household, cache_dir=data_dir / ZONE_CACHE_SUBDIR
+            resolved_query,
+            radius_km=resolved_radius,
+            household=household,
+            cache_dir=data_dir / ZONE_CACHE_SUBDIR,
         )
     except ZoneError as exc:
         typer.echo(f"Zone indisponible: {exc}", err=True)
@@ -3176,14 +4157,24 @@ def drive_zone_command(
         typer.echo("Aucun magasin trouvé dans ce rayon.")
         return
     typer.echo("")
-    for candidate in zone.candidates:
+    visible = (
+        zone.candidates
+        if show_all
+        else [c for c in zone.candidates if _zone_state_label(c) != "hors panier"]
+    )
+    hidden = len(zone.candidates) - len(visible)
+    for candidate in visible:
         state = _zone_state_label(candidate)
         store = candidate.store or "—"
         address = f" — {candidate.address}" if candidate.address else ""
         typer.echo(
             f"{candidate.distance_km:5.1f} km  {store:12} {candidate.name}{address}  [{state}]"
         )
-    selected = [c.store for c in zone.candidates if c.selected and c.store]
+    if hidden:
+        typer.echo(f"… {hidden} magasin(s) hors panier masqué(s) — --all pour tout afficher")
+    # Une enseigne peut avoir plusieurs magasins dans le rayon : la sélection
+    # porte sur l'enseigne, pas sur chaque point de vente.
+    selected = list(dict.fromkeys(c.store for c in zone.candidates if c.selected and c.store))
     typer.echo("")
     if zone.suggested_stores:
         typer.echo(f"Suggérés: {', '.join(zone.suggested_stores)}")
@@ -3197,25 +4188,38 @@ def drive_zone_command(
 
 
 def _zone_state_label(candidate: DriveCandidate) -> str:
+    # Un point de vente non collectable (« espace culturel » Leclerc, Lidl…)
+    # reste hors panier même si son enseigne est désactivée dans le foyer.
+    if not candidate.collectable:
+        return "hors panier"
     if candidate.enabled is True:
         return "active"
     if candidate.enabled is False:
         return "désactivée"
-    if candidate.collectable:
-        return "disponible"
-    return "hors panier"
+    return "disponible"
 
 
 @drive_app.command("plan")
 def drive_plan(
-    shopping_list: Annotated[Path, typer.Argument(help="YAML: items: [{name, quantity, unit}]")],
-    drive: Annotated[str, typer.Option("--drive", help="Nom du drive cible")] = "leclerc",
+    shopping_list: Annotated[
+        Path | None, typer.Argument(help="YAML: items: [...] (ou utiliser --items)")
+    ] = None,
+    items_text: Annotated[
+        str | None,
+        typer.Option("--items", help="Articles séparés par des virgules (alternative au YAML)"),
+    ] = None,
+    drive: Annotated[
+        str | None,
+        typer.Option("--drive", help="Nom du drive cible (défaut : premier drive actif)"),
+    ] = None,
     data_dir: Annotated[
         Path, typer.Option("--data-dir", help="Répertoire données Panier")
     ] = DEFAULT_DATA_DIR,
     output_format: OutputFormat = "text",
 ) -> None:
-    items = read_shopping_items(shopping_list)
+    """Génère les requêtes de recherche produit à lancer sur un drive."""
+    drive = drive or _default_drive(data_dir)
+    items = _resolve_collect_items(shopping_list, items_text)
     catalog = load_catalog(data_dir)
     if normalize_output_format(output_format) == "json":
         plan = build_drive_search_plan(items, drive, catalog=catalog)
@@ -3243,8 +4247,17 @@ def drive_plan(
 
 @drive_app.command("open")
 def drive_open(
-    shopping_list: Annotated[Path, typer.Argument(help="YAML: items: [{name, quantity, unit}]")],
-    drive: Annotated[str, typer.Option("--drive", help="Nom du drive cible")] = "leclerc",
+    shopping_list: Annotated[
+        Path | None, typer.Argument(help="YAML: items: [...] (ou utiliser --items)")
+    ] = None,
+    items_text: Annotated[
+        str | None,
+        typer.Option("--items", help="Articles séparés par des virgules (alternative au YAML)"),
+    ] = None,
+    drive: Annotated[
+        str | None,
+        typer.Option("--drive", help="Nom du drive cible (défaut : premier drive actif)"),
+    ] = None,
     profile: Annotated[str, typer.Option("--profile", help="Profil Managed Browser")] = "courses",
     site: Annotated[str | None, typer.Option("--site", help="Site Managed Browser")] = None,
     browser_command: Annotated[
@@ -3256,21 +4269,24 @@ def drive_open(
     ] = DEFAULT_DATA_DIR,
     output_format: OutputFormat = "text",
 ) -> None:
+    """Ouvre les recherches du plan dans le Managed Browser."""
+    drive = drive or _default_drive(data_dir)
+    items = _resolve_collect_items(shopping_list, items_text)
     if normalize_output_format(output_format) == "json":
-        _j = read_shopping_items(shopping_list)
-        echo_json({"drive": drive, "items": [{"name": i.name} for i in _j]})
+        echo_json({"drive": drive, "items": [{"name": i.name} for i in items]})
         return
-    items = read_shopping_items(shopping_list)
+    _activate_store_urls(data_dir)
     catalog = load_catalog(data_dir)
     browser = ManagedBrowserClient(
         command=browser_command,
-        profile=profile,
+        profile=_drive_profile(data_dir, site or drive, profile),
         site=site or drive,
     )
     try:
         results = open_drive_searches(items, drive, browser, catalog=catalog)
     except ManagedBrowserError as exc:
         typer.echo(f"Erreur Managed Browser: {exc}", err=True)
+        _echo_profile_hint(str(exc), _drive_profile(data_dir, site or drive, profile))
         raise typer.Exit(1) from exc
 
     typer.echo("Recherches ouvertes dans Managed Browser:")
@@ -3290,6 +4306,7 @@ def drive_pick(
     data_dir: Annotated[Path, typer.Option("--data-dir")] = DEFAULT_DATA_DIR,
     output_format: OutputFormat = "text",
 ) -> None:
+    """Choisit le meilleur produit par article parmi des offres collectées."""
     items = read_shopping_items(shopping_list)
     offers = load_offers(prices)
     comparison = normalize_compare_by(compare_by)
@@ -3337,17 +4354,76 @@ def drive_basket(
     since: Annotated[
         str, typer.Option("--since", help="Fenêtre d'historique ex. 7d, 30d, 90d")
     ] = "90d",
-    mode: Annotated[PriceMode, typer.Option("--mode")] = PriceMode.HYBRID,
-    max_stores: Annotated[int, typer.Option("--max-stores", min=1, max=6)] = 2,
-    compare_by: Annotated[str, typer.Option("--compare-by")] = "price",
+    mode: Annotated[
+        PriceMode,
+        typer.Option(
+            "--mode",
+            help="Stratégie prix : simple (prix payé), economic (prix/kg), hybrid (défaut)",
+        ),
+    ] = PriceMode.HYBRID,
+    max_stores: Annotated[
+        int, typer.Option("--max-stores", min=1, max=6, help="Nombre max de drives (défaut : 2)")
+    ] = 2,
+    compare_by: Annotated[
+        str,
+        typer.Option("--compare-by", help="Critère : price (défaut) ou unit-price (prix au kg/L)"),
+    ] = "price",
     include_disabled: Annotated[
         bool,
         typer.Option("--include-disabled", help="Comparer aussi les enseignes désactivées"),
     ] = False,
+    min_order: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--min-order",
+            help="Minimum de commande, format enseigne=montant (répétable ; défaut = foyer)",
+        ),
+    ] = None,
+    add_to_cart: Annotated[
+        bool,
+        typer.Option(
+            "--add-to-cart",
+            help="Pousse le panier recommandé dans le drive réel via Managed Browser.",
+        ),
+    ] = False,
+    remove_from_cart: Annotated[
+        bool,
+        typer.Option(
+            "--remove-from-cart",
+            help="Retire le panier recommandé du drive réel (symétrique de --add-to-cart).",
+        ),
+    ] = False,
+    cart_dry_run: Annotated[
+        bool,
+        typer.Option(
+            "--cart-dry-run/--cart-live",
+            help="Dry-run par défaut : cherche et vérifie les produits sans rien insérer.",
+        ),
+    ] = True,
+    profile: Annotated[str, typer.Option("--profile", help="Profil Managed Browser")] = "courses",
+    browser_command: Annotated[
+        str | None,
+        typer.Option("--browser-command", help="Commande wrapper Managed Browser"),
+    ] = None,
     data_dir: Annotated[Path, typer.Option("--data-dir")] = DEFAULT_DATA_DIR,
     output_format: OutputFormat = "text",
 ) -> None:
     """Compare un panier sur les drives retenus, à partir des prix collectés."""
+    _activate_store_urls(data_dir)
+    _household = load_active_household(data_dir)
+    min_orders: dict[str, float] = (
+        dict(_household.store_min_order_eur) if _household is not None else {}
+    )
+    for entry in min_order or []:
+        if "=" not in entry:
+            raise typer.BadParameter(f"--min-order attend enseigne=montant, reçu {entry!r}")
+        store_key_text, amount_text = entry.split("=", 1)
+        try:
+            min_orders[normalize_name(store_key_text).replace(" ", "")] = float(
+                amount_text.replace(",", ".")
+            )
+        except ValueError as exc:
+            raise typer.BadParameter(f"--min-order invalide : {entry!r}") from exc
     try:
         shopping = parse_items(item, extra=items_text)
         payload = compare_from_history(
@@ -3359,11 +4435,61 @@ def drive_basket(
             max_stores=max_stores,
             compare_by=compare_by,
             include_disabled=include_disabled,
+            store_min_order_eur=min_orders,
         )
     except DriveBasketError as exc:
         typer.echo(f"Panier drive indisponible: {exc}", err=True)
         raise typer.Exit(1) from exc
-    if normalize_output_format(output_format) == "json":
+    if add_to_cart and remove_from_cart:
+        raise typer.BadParameter(
+            "Choisis soit --add-to-cart soit --remove-from-cart, pas les deux."
+        )
+    is_json = normalize_output_format(output_format) == "json"
+    cart_payload: dict | None = None
+    if add_to_cart or remove_from_cart:
+        action = "remove" if remove_from_cart else "add"
+        grouped_lines = cart_lines_from_basket(payload)
+        if not grouped_lines:
+            typer.echo("Aucun produit recommandé : rien à pousser au panier.", err=True)
+            raise typer.Exit(1)
+        if not is_json:
+            echo_cart_plan(grouped_lines, action=action)
+        results: dict[str, dict] = {}
+        for store_name, lines in grouped_lines.items():
+            try:
+                store_results = _run_cart_action(
+                    action,
+                    {store_name: lines},
+                    profile=profile,
+                    browser_command=browser_command,
+                    dry_run=cart_dry_run,
+                    quiet=is_json,
+                    data_dir=data_dir,
+                )
+            except ManagedBrowserError as exc:
+                operation = "Retrait" if remove_from_cart else "Ajout"
+                typer.echo(f"{operation} panier {store_name} indisponible: {exc}", err=True)
+                continue
+            results.update(store_results)
+        run_path = _persist_cart_run(
+            data_dir,
+            action=action,
+            dry_run=cart_dry_run,
+            grouped_lines=grouped_lines,
+            results=results,
+        )
+        cart_payload = {
+            "action": action,
+            "dry_run": cart_dry_run,
+            "run_file": str(run_path),
+            "stores": sorted(grouped_lines),
+            "results": results,
+        }
+        if not is_json:
+            typer.echo(f"Run panier sauvegardé: {run_path}")
+    if is_json:
+        if cart_payload is not None:
+            payload["cart"] = cart_payload
         echo_json(payload)
         return
 
@@ -3371,6 +4497,19 @@ def drive_basket(
         return f"{value:.2f} €"
 
     typer.echo(f"Panier drive — {len(payload['items'])} article(s), fenêtre {since}")
+    for store_name, info in (payload.get("min_orders") or {}).items():
+        minimum = info.get("min_order_eur")
+        basket = info.get("known_basket_eur")
+        shortfall = info.get("shortfall_eur")
+        if basket is None:
+            typer.echo(f"  Minimum {store_name}: {minimum:.2f} € (panier inconnu)")
+        elif shortfall:
+            typer.echo(
+                f"  Minimum {store_name}: {minimum:.2f} € — il manque {shortfall:.2f} € "
+                f"(panier connu {basket:.2f} €)"
+            )
+        else:
+            typer.echo(f"  Minimum {store_name}: {minimum:.2f} € — atteint ({basket:.2f} €)")
     typer.echo("")
     for entry in payload["stores"]:
         state = (
@@ -3390,8 +4529,9 @@ def drive_basket(
     typer.echo("")
     for option in payload["options"]:
         stores = " + ".join(option["stores"])
+        suffix = " [split]" if len(option["stores"]) > 1 else ""
         if option["complete"] and option["total"] is not None:
-            typer.echo(f"{stores}: {eur(option['total'])}")
+            typer.echo(f"{stores}: {eur(option['total'])}{suffix}")
         else:
             missing = ", ".join(option["missing_items"]) or "—"
             typer.echo(f"{stores}: incomplet (manquants: {missing})")
@@ -3427,10 +4567,16 @@ def _drives_for_zone(data_dir: Path, query: str, radius_km: float) -> list[str]:
     if household is not None:
         enabled = household.enabled_stores()
         if enabled:
-            chosen = [c.store for c in zone_result.candidates if c.store in enabled]
+            # Plusieurs magasins d'une même enseigne dans le rayon : la collecte
+            # porte sur l'ENSEIGNE, pas sur chaque point de vente.
+            chosen = list(
+                dict.fromkeys(
+                    c.store for c in zone_result.candidates if c.store and c.store in enabled
+                )
+            )
             if chosen:
                 return chosen
-    return list(zone_result.suggested_stores)
+    return list(dict.fromkeys(zone_result.suggested_stores))
 
 
 def _resolve_collect_drives(
@@ -3527,8 +4673,20 @@ def _collect_zone_drives(
 
 @drive_app.command("collect")
 def drive_collect(
-    shopping_list: Annotated[Path, typer.Argument(help="YAML: items: [...]")],
-    drive: Annotated[str, typer.Option("--drive", help="Nom du drive cible")] = "leclerc",
+    shopping_list: Annotated[
+        Path | None, typer.Argument(help="YAML: items: [...] (ou utiliser --items)")
+    ] = None,
+    items_text: Annotated[
+        str | None,
+        typer.Option(
+            "--items",
+            help="Articles séparés par des virgules (alternative au fichier YAML) — ex. riz,thon,courgettes",
+        ),
+    ] = None,
+    drive: Annotated[
+        str | None,
+        typer.Option("--drive", help="Nom du drive cible (défaut : premier drive actif)"),
+    ] = None,
     zone: Annotated[
         str | None,
         typer.Option("--zone", help="Code postal ou ville : collecte les drives du rayon"),
@@ -3551,8 +4709,11 @@ def drive_collect(
     ] = DEFAULT_DATA_DIR,
     output_format: OutputFormat = "text",
 ) -> None:
+    """Collecte les offres réelles d'un drive (ou d'une zone) via Managed Browser."""
+    drive = drive or _default_drive(data_dir)
+    _activate_store_urls(data_dir)
     _json_collect = normalize_output_format(output_format) == "json"
-    items = read_shopping_items(shopping_list)
+    items = _resolve_collect_items(shopping_list, items_text)
     if zone is not None:
         _collect_zone_drives(
             items=items,
@@ -3567,7 +4728,9 @@ def drive_collect(
             json_output=normalize_output_format(output_format) == "json",
         )
         return
-    resolved_profile = managed_browser_profile_for_drive(profile, site or drive)
+    resolved_profile = managed_browser_profile_for_drive(
+        _drive_profile(data_dir, site or drive, profile), site or drive
+    )
     catalog = load_catalog(data_dir)
     browser = ManagedBrowserClient(
         command=browser_command,
@@ -3580,11 +4743,13 @@ def drive_collect(
         )
     except ManagedBrowserError as exc:
         typer.echo(f"Erreur Managed Browser: {exc}", err=True)
+        _echo_profile_hint(str(exc), resolved_profile)
         raise typer.Exit(1) from exc
 
     if update_cache:
         add_offers_to_cache(data_dir, offers)
-        typer.echo(f"Cache prix mis à jour: {price_cache_path(data_dir)}")
+        if not _json_collect:
+            typer.echo(f"Cache prix mis à jour: {price_cache_path(data_dir)}")
     if offers:
         _record_history(data_dir, drive, offers)
     payload = {"offers": [offer.model_dump(mode="json") for offer in offers]}
@@ -3939,7 +5104,13 @@ def recipe_shopping(
     data_dir: Annotated[Path, typer.Option("--data-dir")] = DEFAULT_DATA_DIR,
     prices: Annotated[Path | None, typer.Option("--prices", help="YAML: offers: [...]")] = None,
     output_format: OutputFormat = "text",
-    mode: Annotated[PriceMode, typer.Option("--mode")] = PriceMode.HYBRID,
+    mode: Annotated[
+        PriceMode,
+        typer.Option(
+            "--mode",
+            help="Stratégie prix : simple (prix payé), economic (prix/kg), hybrid (défaut)",
+        ),
+    ] = PriceMode.HYBRID,
     max_stores: Annotated[int, typer.Option("--max-stores", min=1)] = 2,
     compare_by: Annotated[str, typer.Option("--compare-by")] = "price",
 ) -> None:
@@ -4117,7 +5288,13 @@ def plan(
         typer.Option("--browser-command", help="Commande wrapper Managed Browser"),
     ] = None,
     max_results: Annotated[int, typer.Option("--max-results", min=1)] = 5,
-    mode: Annotated[PriceMode, typer.Option("--mode")] = PriceMode.HYBRID,
+    mode: Annotated[
+        PriceMode,
+        typer.Option(
+            "--mode",
+            help="Stratégie prix : simple (prix payé), economic (prix/kg), hybrid (défaut)",
+        ),
+    ] = PriceMode.HYBRID,
     max_stores: Annotated[int, typer.Option("--max-stores", min=1)] = 2,
     compare_by: Annotated[str, typer.Option("--compare-by")] = "price",
     use_pantry: Annotated[bool, typer.Option("--use-pantry/--no-pantry")] = True,
@@ -4197,6 +5374,7 @@ def plan(
     output_format: OutputFormat = "text",
 ) -> None:
     _json = normalize_output_format(output_format) == "json"
+    _activate_store_urls(data_dir)
     split_limits = split_thresholds(
         data_dir,
         min_eur=split_min_savings_eur,
@@ -4444,6 +5622,7 @@ def plan(
                     profile=profile,
                     browser_command=browser_command,
                     dry_run=cart_dry_run,
+                    data_dir=data_dir,
                 )
             except ManagedBrowserError as exc:
                 operation = "Suppression panier" if remove_from_cart else "Ajout panier"
@@ -4475,6 +5654,7 @@ def cart_status(
     ] = False,
     output_format: OutputFormat = "text",
 ) -> None:
+    _activate_store_urls(data_dir)
     is_json = normalize_output_format(output_format) == "json"
     try:
         run = load_cart_run(data_dir, run_id)
@@ -4484,22 +5664,32 @@ def cart_status(
             raise typer.Exit(code=0) from exc
         raise typer.BadParameter(str(exc)) from exc
     summary = _cart_run_results_summary(run)
-    if is_json and not browser:
-        echo_json(
-            {
-                "id": run.id,
-                "action": run.action,
-                "dry_run": run.dry_run,
-                "created_at": run.created_at,
-                "summary": summary,
-                "file": str(cart_run_path(data_dir, run.id)),
-                "grouped_lines": {
-                    store: [_dc_asdict(line) for line in lines]
-                    for store, lines in run.grouped_lines.items()
-                },
-                "results": run.results,
+    if is_json:
+        payload: dict = {
+            "id": run.id,
+            "action": run.action,
+            "dry_run": run.dry_run,
+            "created_at": run.created_at,
+            "summary": summary,
+            "file": str(cart_run_path(data_dir, run.id)),
+            "grouped_lines": {
+                store: [_dc_asdict(line) for line in lines]
+                for store, lines in run.grouped_lines.items()
+            },
+            "results": run.results,
+        }
+        if browser:
+            payload["stores"] = {
+                store: run_cart_status_for_store(
+                    store,
+                    lines,
+                    profile=profile,
+                    browser_command=browser_command,
+                    data_dir=data_dir,
+                )
+                for store, lines in run.grouped_lines.items()
             }
-        )
+        echo_json(payload)
         return
     typer.echo(f"Dernier run panier: {run.id}")
     typer.echo(f"  Action: {run.action}")
@@ -4515,7 +5705,11 @@ def cart_status(
         return
     for store, lines in run.grouped_lines.items():
         status = run_cart_status_for_store(
-            store, lines, profile=profile, browser_command=browser_command
+            store,
+            lines,
+            profile=profile,
+            browser_command=browser_command,
+            data_dir=data_dir,
         )
         _echo_cart_status(store, status)
 
@@ -4529,6 +5723,7 @@ def cart_add(
     cart_dry_run: Annotated[bool, typer.Option("--cart-dry-run/--cart-live")] = True,
     output_format: OutputFormat = "text",
 ) -> None:
+    _activate_store_urls(data_dir)
     _json_ca = normalize_output_format(output_format) == "json"
     try:
         run = load_cart_run(data_dir, run_id)
@@ -4543,6 +5738,7 @@ def cart_add(
         profile=profile,
         browser_command=browser_command,
         dry_run=cart_dry_run,
+        data_dir=data_dir,
     )
     path = _persist_cart_run(
         data_dir,
@@ -4576,6 +5772,7 @@ def cart_remove(
     cart_dry_run: Annotated[bool, typer.Option("--cart-dry-run/--cart-live")] = True,
     output_format: OutputFormat = "text",
 ) -> None:
+    _activate_store_urls(data_dir)
     _json_cr = normalize_output_format(output_format) == "json"
     try:
         run = load_cart_run(data_dir, run_id)
@@ -4592,6 +5789,7 @@ def cart_remove(
         profile=profile,
         browser_command=browser_command,
         dry_run=cart_dry_run,
+        data_dir=data_dir,
     )
     path = _persist_cart_run(
         data_dir,
@@ -4632,6 +5830,7 @@ def cart_sync(
     ] = False,
     output_format: OutputFormat = "text",
 ) -> None:
+    _activate_store_urls(data_dir)
     _json_cs = normalize_output_format(output_format) == "json"
     _sync_payload: dict[str, Any] = {"run_id": run_id, "diffs": {}}
     if apply:
@@ -4643,7 +5842,11 @@ def cart_sync(
     _sync_payload["run_id"] = run.id
     for store, lines in run.grouped_lines.items():
         status = run_cart_status_for_store(
-            store, lines, profile=profile, browser_command=browser_command
+            store,
+            lines,
+            profile=profile,
+            browser_command=browser_command,
+            data_dir=data_dir,
         )
         diff = cart_sync_diff(store, lines, status)
         _sync_payload["diffs"][store] = {"status": status, "diff": diff}
@@ -4682,7 +5885,13 @@ def week(
     profile: Annotated[str, typer.Option("--profile", help="Profil Managed Browser")] = "courses",
     browser_command: Annotated[str | None, typer.Option("--browser-command")] = None,
     max_results: Annotated[int, typer.Option("--max-results", min=1)] = 5,
-    mode: Annotated[PriceMode, typer.Option("--mode")] = PriceMode.HYBRID,
+    mode: Annotated[
+        PriceMode,
+        typer.Option(
+            "--mode",
+            help="Stratégie prix : simple (prix payé), economic (prix/kg), hybrid (défaut)",
+        ),
+    ] = PriceMode.HYBRID,
     max_stores: Annotated[int, typer.Option("--max-stores", min=1)] = 2,
     compare_by: Annotated[str, typer.Option("--compare-by")] = "price",
     use_pantry: Annotated[bool, typer.Option("--use-pantry/--no-pantry")] = True,
@@ -5060,7 +6269,13 @@ def compare(
     shopping_list: Annotated[Path, typer.Argument(help="YAML: items: [{name, quantity, unit}]")],
     prices: Annotated[Path | None, typer.Option("--prices", help="YAML: offers: [...]")] = None,
     data_dir: Annotated[Path, typer.Option("--data-dir")] = DEFAULT_DATA_DIR,
-    mode: Annotated[PriceMode, typer.Option("--mode")] = PriceMode.HYBRID,
+    mode: Annotated[
+        PriceMode,
+        typer.Option(
+            "--mode",
+            help="Stratégie prix : simple (prix payé), economic (prix/kg), hybrid (défaut)",
+        ),
+    ] = PriceMode.HYBRID,
     max_stores: Annotated[int, typer.Option("--max-stores", min=1)] = 2,
     compare_by: Annotated[str, typer.Option("--compare-by")] = "price",
     price_history: Annotated[
