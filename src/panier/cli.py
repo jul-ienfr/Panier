@@ -323,6 +323,24 @@ def read_shopping_items(path: Path) -> list[ShoppingItem]:
     return [ShoppingItem.model_validate(item) for item in data.get("items", [])]
 
 
+def read_shopping_items_arg(value: str) -> list[ShoppingItem]:
+    """Charge une liste de courses depuis un fichier YAML ou une liste inline.
+
+    L'UI Argos ne peut pas écrire de fichier : son champ « liste » envoie
+    « riz,thon,lait ». Sans ce repli, `panier compare` recevait une chaîne
+    traitée comme un chemin et échouait en FileNotFoundError.
+    """
+    path = Path(value)
+    if path.exists():
+        return read_shopping_items(path)
+    names = [part.strip() for part in value.split(",") if part.strip()]
+    if not names:
+        raise typer.BadParameter(
+            "liste vide : donnez un fichier YAML ou des articles séparés par des virgules"
+        )
+    return [ShoppingItem(name=name) for name in names]
+
+
 def _resolve_collect_items(
     shopping_list: Path | None, items_text: str | None
 ) -> list[ShoppingItem]:
@@ -6266,7 +6284,9 @@ def week(
 
 @app.command("compare")
 def compare(
-    shopping_list: Annotated[Path, typer.Argument(help="YAML: items: [{name, quantity, unit}]")],
+    shopping_list: Annotated[
+        str, typer.Argument(help="YAML items: [...] ou liste inline riz,thon,lait")
+    ],
     prices: Annotated[Path | None, typer.Option("--prices", help="YAML: offers: [...]")] = None,
     data_dir: Annotated[Path, typer.Option("--data-dir")] = DEFAULT_DATA_DIR,
     mode: Annotated[
@@ -6310,7 +6330,7 @@ def compare(
         min_eur=split_min_savings_eur,
         min_percent=split_min_savings_percent,
     )
-    items = read_shopping_items(shopping_list)
+    items = read_shopping_items_arg(shopping_list)
     raw_offers = load_offers(prices) if prices is not None else load_price_cache(data_dir).offers
     comparison = normalize_compare_by(compare_by)
     items, offers, constraints = prepare_items_and_offers(items, raw_offers, data_dir)
