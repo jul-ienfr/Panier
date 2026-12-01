@@ -1274,7 +1274,8 @@ def _carrefour_cart_status_via_drawer(
     store_url = None
     if data_dir:
         household = load_active_household(data_dir)
-        store_url = household.store_url_for(store)
+        if household is not None:
+            store_url = household.store_url_for(store)
     if not store_url:
         store_url = store_base_url(store)
     if not store_url:
@@ -1533,12 +1534,12 @@ def _status_from_labels(
     for index, line in enumerate(lines):
         wanted = [t for t in normalize_name(line.product or line.item).split() if len(t) >= 3]
         best: tuple[float, int | None, list[str]] = (0.0, None, [])
-        for actual_index, label in enumerate(labels):
+        for label_index, label in enumerate(labels):
             text = normalize_name(label)
             hits = [token for token in wanted if token in text]
             score = len(hits) / len(wanted) if wanted else 0.0
             if score > best[0]:
-                best = (score, actual_index, hits)
+                best = (score, label_index, hits)
         score, actual_index, hits = best
         confidence = "none" if score == 0 else "high" if score >= 0.75 else "low"
         expected_matches.append(
