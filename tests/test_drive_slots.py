@@ -251,6 +251,17 @@ def test_generic_reader_is_used_for_non_carrefour_stores(browser: type[FakeClien
     assert "panier-generic-slots" in js
 
 
+def test_generic_reader_rejects_nav_labels_and_flags_challenges() -> None:
+    js = slots.GENERIC_SLOTS_JS
+    # « Jeu Courses U » ne doit plus passer pour un jour : mot de jour suivi
+    # d'une date (ou seul), sinon rejet.
+    assert "dayWordRe" in js
+    assert "isDay" in js
+    # Une page d'interstitiel est signalée, pas rendue comme « 0 créneau ».
+    assert "anti_bot_challenge" in js
+    assert "just a moment" in js
+
+
 def test_slot_store_registry_covers_the_five_drives() -> None:
     assert slot_store_names() == ["auchan", "carrefour", "intermarche", "leclerc", "superu"]
     assert slot_store_info("carrefour").validated_live is True

@@ -87,8 +87,20 @@ async ({ dryRun, date, time }) => {
     || el.getAttribute?.('aria-disabled') === 'true'
     || Boolean(el.closest?.('[aria-disabled="true"]'));
   const openRe = /(pr[eé]r[eé]server|r[eé]server|choisir|voir|modifier).{0,24}cr[eé]neau|cr[eé]neaux?\s+(de\s+)?(retrait|drive|livraison)/i;
-  const dayRe = /^(aujourd'?hui|demain|(lun|mar|mer|jeu|ven|sam|dim)\.?|\d{1,2}\s+(janv|f[eé]vr|mars|avr|mai|juin|juil|ao[uû]t|sept|oct|nov|d[eé]c))/i;
   const timeRe = /\b\d{1,2}\s*[:h]\s*\d{2}\b/;
+  // Un « jour » est un mot de jour suivi d'une date (ou seul), jamais un
+  // libellé de navigation du type « Jeu Courses U » qui matchait le préfixe.
+  const dayWordRe = /^(auj|aujourd'?hui|demain|lundi|mardi|mercredi|jeudi|vendredi|samedi|dimanche|lun|mar|mer|jeu|ven|sam|dim)\.?\b/i;
+  const monthWordRe = /^\d{1,2}\s+(janv|f[eé]vr|mars|avr|mai|juin|juil|ao[uû]t|sept|oct|nov|d[eé]c)/i;
+  const isDay = (text) => {
+    const match = text.match(dayWordRe);
+    if (match) {
+      const rest = text.slice(match[0].length).trim();
+      return rest === '' || /^\d{1,2}\b/.test(rest);
+    }
+    return monthWordRe.test(text);
+  };
+  const batchProof = /just a moment|un instant|v[ée]rifiez que vous [eê]tes (un )?humain|access denied|acc[eè]s refus[ée]/i;
   const clickable = (root) => Array.from((root || document).querySelectorAll(
     'button, a, [role=button], [role=radio], label, li'
   )).filter((el) => !disabled(el));
@@ -105,12 +117,27 @@ async ({ dryRun, date, time }) => {
   ));
   const scope = dialogs.find((d) => /cr[eé]neau/i.test(textOf(d))) || document.body;
 
+  // Une page d'interstitiel (Cloudflare « Just a moment… », captcha) n'expose
+  // aucun créneau : le dire plutôt que de rendre une liste vide trompeuse.
+  const pageHead = String(document.title || '') + ' ' + textOf(document.body).slice(0, 2000);
+  if (batchProof.test(pageHead)
+      || Boolean(document.querySelector('iframe[src*=captcha-delivery], #datadome-captcha, .datadome-captcha, [id*=dd-captcha]'))) {
+    return {
+      ok: false,
+      url: location.href,
+      blocked_by: 'anti_bot_challenge',
+      error: 'challenge anti-bot/captcha détecté (session non connectée ou trop fraîche)',
+    };
+  }
+
   const collect = (matcher, maxLen) => {
     const seen = new Set();
     const out = [];
     for (const el of clickable(scope)) {
       const text = textOf(el);
-      if (!text || text.length > maxLen || !matcher.test(text)) continue;
+      if (!text || text.length > maxLen) continue;
+      const matched = typeof matcher === 'function' ? matcher(text) : matcher.test(text);
+      if (!matched) continue;
       const key = text.toLowerCase();
       if (seen.has(key)) continue;
       seen.add(key);
@@ -118,7 +145,7 @@ async ({ dryRun, date, time }) => {
     }
     return out;
   };
-  const dayRows = () => collect(dayRe, 60);
+  const dayRows = () => collect({ test: isDay }, 60);
   const slotRows = () => collect(timeRe, 60);
 
   const days = dayRows().map((row) => row.text);
