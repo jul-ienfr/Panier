@@ -152,16 +152,33 @@ async ({ dryRun, date, time }) => {
   const slots = slotRows().map((row) => row.text);
 
   if (dryRun || !date || !time) {
-    const nothing = !opened && !days.length && !slots.length;
+    const bodyText = norm(document.body?.innerText || '');
+    const login = /wamlogininter|espaceclient-login|connexion\.aspx|se connecter|identifiez-vous|mon compte/i.test(
+      location.href + ' ' + norm(document.title || '')
+    );
+    const errorPage = /page d'erreur|n'a pas pu [eê]tre trouv[ée]e|erreur 404|404 not found/i.test(
+      norm(document.title || '') + ' ' + bodyText.slice(0, 600)
+    );
+    let note = null;
+    if (!days.length && !slots.length) {
+      if (errorPage) {
+        note = "page magasin introuvable : l'URL du drive est invalide (vérifier store_urls du foyer)";
+      } else if (login) {
+        note = 'session non connectée : les créneaux ne sont lisibles qu\'après connexion au compte du drive';
+      } else if (!opened) {
+        note = "aucun bouton de créneaux sur cette page (le sélecteur de retrait est peut-être sur la page panier, après connexion)";
+      } else {
+        note = 'sélecteur ouvert mais aucun créneau affiché';
+      }
+    }
     return {
-      ok: true,
+      ok: !errorPage,
       url: location.href,
       opened,
       days,
       slots,
-      note: nothing
-        ? 'aucun sélecteur de créneaux détecté (session non connectée ou enseigne sans créneaux en ligne)'
-        : null,
+      note,
+      blocked_by: login ? 'login_required' : null,
     };
   }
 

@@ -4810,7 +4810,7 @@ def drive_slots(
         echo_json(result)
         return
     if not result.get("ok"):
-        typer.echo(f"Échec: {result.get('error')}", err=True)
+        typer.echo(f"Échec: {result.get('error') or result.get('note')}", err=True)
         raise typer.Exit(code=1)
     if dry_run:
         slots = result.get("slots") or []

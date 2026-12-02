@@ -251,6 +251,34 @@ def test_generic_reader_is_used_for_non_carrefour_stores(browser: type[FakeClien
     assert "panier-generic-slots" in js
 
 
+def test_generic_reader_distinguishes_failure_causes() -> None:
+    js = slots.GENERIC_SLOTS_JS
+    # Une URL magasin invalide, une session non connectée et une page sans
+    # sélecteur ne doivent pas produire le même constat.
+    assert "page magasin introuvable" in js
+    assert "session non connectée" in js
+    assert "login_required" in js
+    assert "n'a pas pu [eê]tre trouv" in js
+
+
+def test_cli_surfaces_note_when_reader_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        slots,
+        "list_or_book_slots",
+        lambda **kwargs: {
+            "ok": False,
+            "note": "page magasin introuvable : l'URL du drive est invalide",
+        },
+    )
+
+    result = _run(["--store", "leclerc", "--data-dir", str(tmp_path)])
+
+    assert result.exit_code == 1
+    assert "page magasin introuvable" in result.output
+
+
 def test_generic_reader_rejects_nav_labels_and_flags_challenges() -> None:
     js = slots.GENERIC_SLOTS_JS
     # « Jeu Courses U » ne doit plus passer pour un jour : mot de jour suivi
