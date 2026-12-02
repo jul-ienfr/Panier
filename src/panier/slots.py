@@ -70,12 +70,10 @@ def list_or_book_slots(
 ) -> dict[str, Any]:
     client = ManagedBrowserClient("http://127.0.0.1:9377", timeout_seconds=180, user_agent="panier-drive-cli")
     client.open(profile=profile, site="carrefour", url=url)
-    payload = json.dumps({"dryRun": dry_run, "date": date, "time": time})
     js = CARREFOUR_SLOTS_JS.replace(
         "async ({ dryRun, date, time }) => {",
         f"async () => {{ const dryRun = {json.dumps(dry_run)}; const date = {json.dumps(date)}; const time = {json.dumps(time)};",
     )
-    del payload
     result = client.console_eval(profile, "carrefour", js).get("result")
     if not isinstance(result, dict):
         return {"ok": False, "error": "réponse inattendue"}
