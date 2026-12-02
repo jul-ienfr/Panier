@@ -66,10 +66,13 @@ from panier.constraints import (
 )
 from panier.deterministic import NO_LLM_ENV_VAR, explain_item, no_llm_status
 from panier.drive import (
+    _DRIVE_BASE_URLS,
     best_offer_for_item,
     build_drive_search_plan,
+    canonical_drive_name,
     collect_drive_offers,
     open_drive_searches,
+    store_base_url,
 )
 from panier.drive_basket import DriveBasketError, compare_from_history, parse_items
 from panier.history_store import (
@@ -479,6 +482,13 @@ def recipes_to_shopping_payload(items: list[ShoppingItem]) -> dict[str, list[dic
 # recherche n'expose pas de bouton d'ajout (seul le PDP en a un).
 _JS_EVAL_CART_STORES = frozenset({"superu", "intermarche"})
 
+# Page drive par défaut quand le foyer ne déclare aucune ancre magasin.
+# Carrefour n'a pas d'URL magasin « générique » : sans magasin choisi, la page
+# drive est vide, donc on garde une page drive réelle comme point d'entrée.
+_DEFAULT_SLOT_URLS = {
+    "carrefour": "https://www.carrefour.fr/magasin/market-callian/drive",
+}
+
 
 def cart_flow_name_for_drive(drive: str) -> str:
     normalized = normalize_name(drive)
@@ -739,6 +749,17 @@ def run_cart_flow_for_store(
             raw_result = _eval_browser_js(browser, expression, reopen_url=target_url)
             value = _unwrap_browser_payload(raw_result)
             line_result = value if isinstance(value, dict) else {"raw": value}
+            # DataDome est intermittent : un challenge peut se lever au premier
+            # hit puis laisser passer (cookie posé). Une seule reprise, même URL.
+            if line_result.get("blocked_by") == "anti_bot_challenge":
+                time.sleep(2.5)
+                browser.navigate(target_url)
+                retry_raw = _eval_browser_js(browser, expression, reopen_url=target_url)
+                retry_value = _unwrap_browser_payload(retry_raw)
+                if isinstance(retry_value, dict) and not retry_value.get("blocked_by"):
+                    line_result = retry_value
+                else:
+                    line_result["retried_after_challenge"] = True
             # `catalog_found` seul ne suffit pas : la fiche produit Carrefour
             # affiche le bon libellé mais aucun bouton d'ajout (le drive se
             # choisit sur la page magasin). Il faut donc essayer l'URL de
@@ -4737,7 +4758,9 @@ def _collect_zone_drives(
 
 @drive_app.command("slots")
 def drive_slots(
-    store: Annotated[str, typer.Option("--store", help="Enseigne cible (pilote: carrefour)")] = "carrefour",
+    store: Annotated[
+        str, typer.Option("--store", help="Enseigne: carrefour, leclerc, superu, auchan, intermarche")
+    ] = "carrefour",
     date: Annotated[str | None, typer.Option("--date", help="Jour à réserver, ex. 'Mar 1 Déc'")] = None,
     time: Annotated[str | None, typer.Option("--time", help="Créneau, ex. '09:30 - 10:00'")] = None,
     confirm: Annotated[bool, typer.Option("--confirm", help="Réserver réellement le créneau")] = False,
@@ -4748,24 +4771,40 @@ def drive_slots(
     """Liste (ou réserve) les créneaux drive disponibles.
 
     Lecture seule par défaut. La réservation exige `--confirm` ET `--date`/`--time`.
+    Seul Carrefour a un lecteur validé en live ; les autres enseignes utilisent
+    un lecteur générique qui signale explicitement l'absence de sélecteur détecté.
     """
-    from panier.slots import list_or_book_slots
+    from panier.slots import list_or_book_slots, slot_store_info, slot_store_names
 
-    normalized = store.strip().lower()
-    if normalized != "carrefour":
-        raise typer.BadParameter(
-            "créneaux : pilote limité à carrefour (les autres enseignes n'ont pas encore "
-            "de lecture de créneaux validée)"
-        )
+    normalized = canonical_drive_name(store)
+    try:
+        slot_store_info(normalized)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
     household = load_active_household(data_dir)
     url = household.store_url_for(normalized) if household is not None else None
     if not url:
-        url = "https://www.carrefour.fr/magasin/market-callian/drive"
+        url = (
+            store_base_url(normalized)
+            or _DEFAULT_SLOT_URLS.get(normalized)
+            or _DRIVE_BASE_URLS.get(normalized)
+        )
+    if not url:
+        raise typer.BadParameter(
+            f"aucune URL connue pour {normalized!r} ; ajoutez --store-url dans profile edit."
+        )
     accounts = (household.drive_accounts if household is not None else {}) or {}
-    browser_profile = accounts.get(normalized) or f"courses-{normalized}"
+    browser_profile = accounts.get(normalized) or managed_browser_profile_for_drive(
+        profile, normalized
+    )
     dry_run = not (confirm and date and time)
     result = list_or_book_slots(
-        url=url, profile=browser_profile, date=date, time=time, dry_run=dry_run
+        store=normalized,
+        url=url,
+        profile=browser_profile,
+        date=date,
+        time=time,
+        dry_run=dry_run,
     )
     if normalize_output_format(output_format) == "json":
         echo_json(result)
@@ -4774,12 +4813,21 @@ def drive_slots(
         typer.echo(f"Échec: {result.get('error')}", err=True)
         raise typer.Exit(code=1)
     if dry_run:
-        typer.echo(f"Créneaux {normalized} — {len(result.get('slots') or [])} disponible(s)")
-        for slot in result.get("slots") or []:
+        slots = result.get("slots") or []
+        typer.echo(f"Créneaux {normalized} — {len(slots)} disponible(s)")
+        for slot in slots:
             typer.echo(f"  {slot}")
+        if result.get("note"):
+            typer.echo(f"Note: {result['note']}")
+        if normalized not in {"carrefour"}:
+            typer.echo(
+                f"Lecteur générique (non validé en live) ; enseignes supportées : {', '.join(slot_store_names())}."
+            )
         typer.echo("Lecture seule : ajoutez --date/--time et --confirm pour réserver.")
     else:
-        typer.echo(f"Créneau réservé: {date} {time}" if result.get("booked") else "Réservation non confirmée")
+        typer.echo(
+            f"Créneau réservé: {date} {time}" if result.get("booked") else "Réservation non confirmée"
+        )
 
 
 @drive_app.command("collect")

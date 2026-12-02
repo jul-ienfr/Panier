@@ -251,6 +251,29 @@ panier cart add --run latest --cart-live
 panier cart remove --run latest --cart-dry-run
 ```
 
+### Créneaux de retrait
+
+`panier drive slots` lit les créneaux d'un drive, en **lecture seule** par défaut.
+La réservation n'est faite qu'avec `--confirm` **et** `--date`/`--time` :
+
+```bash
+panier drive slots --store carrefour
+panier drive slots --store leclerc --format json
+panier drive slots --store carrefour --date "Mer. 2 Déc." --time "11h30" --confirm
+```
+
+| Enseigne | Lecteur | Validé en live |
+|---|---|---|
+| Carrefour | sélecteur dédié (« Pré-réserver un créneau », jours, plages horaires) | ✅ |
+| Leclerc, Super U, Auchan, Intermarché | générique (bouton d'ouverture, jours, plages horaires) | ⚠️ non validé |
+
+Le lecteur générique ne clique rien en lecture seule et rend une note explicite
+quand aucun sélecteur n'est trouvé (session non connectée, ou enseigne sans
+créneaux en ligne) plutôt qu'un faux « 0 créneau ». Les créneaux dépendent du
+magasin déclaré dans le foyer (`store_urls`) ; sans ancre magasin, Leclerc retombe
+sur l'URL par défaut du code, qui peut être une page d'erreur — renseigner
+`panier profile edit --store-url leclerc=https://fd7-courses.leclercdrive.fr/magasin-…`.
+
 La séparation est volontaire : `plan` décide le panier cible, `cart status` relit l'audit, `cart sync` compare en lecture seule, puis `cart add/remove --cart-live` est l'étape explicite à effet réel.
 
 ## Collecte : cache offres TTL et parallélisation

@@ -911,12 +911,30 @@ async ({ item, product, quantity, dryRun }) => {
   }
   const wantedTokens = wanted.split(/[^a-z0-9]+/).filter((token) => token.length >= 3);
   const textOf = (node) => norm(node?.innerText || node?.textContent || '');
-  try {
-    for (let w = 0; w < 40 && !document.querySelector('.liWCRS310_Product'); w += 1) {
-      await sleep(250);
-    }
-  } catch (e) { /* ignore wait errors */ }
-  const productCards = Array.from(document.querySelectorAll('.liWCRS310_Product'));
+  // Leclerc charge sa grille en différé et sa classe de carte peut changer
+  // (`.liWCRS310_Product` observée, mais pas garantie). Grille primaire si
+  // présente, sinon repli sur un conteneur qui porte un prix ET un bouton
+  // d'ajout — jamais une simple `li` de navigation.
+  const collectCards = () => {
+    const primary = Array.from(document.querySelectorAll('.liWCRS310_Product'));
+    if (primary.length) return primary;
+    const fallback = Array.from(document.querySelectorAll(
+      'article, li, [class*="product" i], [class*="produit" i]'
+    ));
+    return fallback.filter((node) => {
+      const text = textOf(node);
+      if (!text || text.length > 1200 || !/\d+([.,]\d{2})?\s*€/.test(text)) return false;
+      return Array.from(node.querySelectorAll('button, a, [role=button]')).some((el) =>
+        /ajouter|panier|add/i.test(textOf(el) + ' ' + (el.getAttribute?.('aria-label') || ''))
+      );
+    });
+  };
+  let productCards = collectCards();
+  for (let w = 0; w < 40 && !productCards.length; w += 1) {
+    await sleep(250);
+    if (w === 12 || w === 28) window.scrollBy(0, window.innerHeight);
+    productCards = collectCards();
+  }
   const scored = productCards
     .map((node) => {
       const text = textOf(node);
@@ -971,7 +989,7 @@ async ({ item, product, quantity, dryRun }) => {
     changed_after_click: changed,
     button_label: addButton ? (addButton.innerText || addButton.textContent || addButton.getAttribute?.('aria-label') || addButton.value || '').trim() : '',
     visible_text: visibleText.slice(0, 500),
-    error,
+    error: error || (catalogFound ? null : 'aucune carte produit reconnue (page vide, session non connectée ou sélecteur changé)'),
   };
 }
 """

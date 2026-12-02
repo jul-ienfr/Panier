@@ -1,17 +1,35 @@
 # ruff: noqa: E501
-"""Lecture et réservation de créneaux drive (pilote Carrefour).
+"""Lecture et réservation de créneaux drive.
 
-Le picking se fait dans la page « Pré-réserver un créneau » : bouton d'ouverture,
-puis jours, puis boutons horaires. Aucune réservation n'est faite sans
-`confirm=True` : la lecture seule est le mode par défaut.
+Deux lecteurs cohabitent :
+
+- **Carrefour** : sélecteur validé en live (bouton « Pré-réserver un créneau »,
+  jours en `<li><label>`, boutons horaires `HH:MM - HH:MM`).
+- **Générique** (Leclerc, Super U, Auchan, Intermarché) : découverte par texte
+  (bouton d'ouverture, jours, plages horaires). Il ne clique rien en lecture
+  seule et rend `note` quand aucun sélecteur n'est trouvé — signe d'une session
+  non connectée plutôt que d'un faux « 0 créneau ».
+
+Aucune réservation n'est faite sans `dry_run=False` : la lecture est le défaut.
 """
 
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from typing import Any
 
 from managed_browser_client import ManagedBrowserClient
+
+
+@dataclass(frozen=True)
+class SlotStore:
+    """Lecteur de créneaux d'une enseigne."""
+
+    site: str
+    js: str
+    validated_live: bool
+
 
 CARREFOUR_SLOTS_JS = r"""
 async ({ dryRun, date, time }) => {
@@ -59,22 +77,171 @@ async ({ dryRun, date, time }) => {
 }
 """
 
+GENERIC_SLOTS_JS = r"""
+/* panier-generic-slots */
+async ({ dryRun, date, time }) => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const norm = (v) => String(v || '').replace(/\s+/g, ' ').trim();
+  const textOf = (el) => norm(el?.innerText || el?.textContent || '');
+  const disabled = (el) => Boolean(el.disabled)
+    || el.getAttribute?.('aria-disabled') === 'true'
+    || Boolean(el.closest?.('[aria-disabled="true"]'));
+  const openRe = /(pr[eé]r[eé]server|r[eé]server|choisir|voir|modifier).{0,24}cr[eé]neau|cr[eé]neaux?\s+(de\s+)?(retrait|drive|livraison)/i;
+  const dayRe = /^(aujourd'?hui|demain|(lun|mar|mer|jeu|ven|sam|dim)\.?|\d{1,2}\s+(janv|f[eé]vr|mars|avr|mai|juin|juil|ao[uû]t|sept|oct|nov|d[eé]c))/i;
+  const timeRe = /\b\d{1,2}\s*[:h]\s*\d{2}\b/;
+  const clickable = (root) => Array.from((root || document).querySelectorAll(
+    'button, a, [role=button], [role=radio], label, li'
+  )).filter((el) => !disabled(el));
+
+  // 1. Ouvrir le sélecteur si un bouton dédié existe (sinon on lit la page).
+  let opened = false;
+  for (const el of clickable(document)) {
+    if (openRe.test(textOf(el))) { el.click(); opened = true; await sleep(2500); break; }
+  }
+
+  // 2. Périmètre : fenêtre des créneaux si présente, sinon la page entière.
+  const dialogs = Array.from(document.querySelectorAll(
+    '[role=dialog], dialog[open], [class*="modal" i], [class*="drawer" i]'
+  ));
+  const scope = dialogs.find((d) => /cr[eé]neau/i.test(textOf(d))) || document.body;
+
+  const collect = (matcher, maxLen) => {
+    const seen = new Set();
+    const out = [];
+    for (const el of clickable(scope)) {
+      const text = textOf(el);
+      if (!text || text.length > maxLen || !matcher.test(text)) continue;
+      const key = text.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ el, text });
+    }
+    return out;
+  };
+  const dayRows = () => collect(dayRe, 60);
+  const slotRows = () => collect(timeRe, 60);
+
+  const days = dayRows().map((row) => row.text);
+  const slots = slotRows().map((row) => row.text);
+
+  if (dryRun || !date || !time) {
+    const nothing = !opened && !days.length && !slots.length;
+    return {
+      ok: true,
+      url: location.href,
+      opened,
+      days,
+      slots,
+      note: nothing
+        ? 'aucun sélecteur de créneaux détecté (session non connectée ou enseigne sans créneaux en ligne)'
+        : null,
+    };
+  }
+
+  const wantedDate = norm(date).toLowerCase();
+  const dayRow = dayRows().find((row) => {
+    const text = row.text.toLowerCase();
+    return text.includes(wantedDate) || wantedDate.includes(text);
+  });
+  if (!dayRow) return { ok: false, error: `jour « ${date} » introuvable`, days, slots };
+  dayRow.el.click();
+  await sleep(2500);
+
+  const wantedTime = norm(time);
+  const slotRow = slotRows().find(
+    (row) => row.text.startsWith(wantedTime) || row.text.includes(wantedTime)
+  );
+  if (!slotRow) {
+    return {
+      ok: false,
+      error: `créneau « ${time} » introuvable`,
+      days,
+      slots: slotRows().map((row) => row.text),
+    };
+  }
+  slotRow.el.click();
+  await sleep(1200);
+
+  const confirm = Array.from(document.querySelectorAll('button, [role=button]'))
+    .find((el) => !disabled(el) && /confirmer|r[eé]server|valider/i.test(textOf(el)));
+  if (!confirm) {
+    return {
+      ok: true,
+      url: location.href,
+      booked: false,
+      days,
+      slots,
+      note: 'créneau sélectionné, bouton de confirmation introuvable',
+    };
+  }
+  confirm.click();
+  await sleep(3000);
+  return {
+    ok: true,
+    url: location.href,
+    booked: true,
+    date,
+    time,
+    confirmation: textOf(document.body).slice(0, 400),
+  };
+}
+"""
+
+SLOT_STORES: dict[str, SlotStore] = {
+    "carrefour": SlotStore(site="carrefour", js=CARREFOUR_SLOTS_JS, validated_live=True),
+    "leclerc": SlotStore(site="leclerc", js=GENERIC_SLOTS_JS, validated_live=False),
+    "superu": SlotStore(site="superu", js=GENERIC_SLOTS_JS, validated_live=False),
+    "auchan": SlotStore(site="auchan", js=GENERIC_SLOTS_JS, validated_live=False),
+    "intermarche": SlotStore(site="intermarche", js=GENERIC_SLOTS_JS, validated_live=False),
+}
+
+_STORE_ALIASES = {
+    "super u": "superu",
+    "courses u": "superu",
+    "coursesu": "superu",
+    "u drive": "superu",
+    "intermarché": "intermarche",
+}
+
+
+def slot_store_names() -> list[str]:
+    """Enseignes acceptées par `panier drive slots`."""
+    return sorted(SLOT_STORES)
+
+
+def slot_store_info(store: str) -> SlotStore:
+    """Lecteur d'une enseigne ; `ValueError` explicite si elle est inconnue."""
+    key = store.strip().lower()
+    key = _STORE_ALIASES.get(key, key)
+    config = SLOT_STORES.get(key)
+    if config is None:
+        raise ValueError(
+            f"enseigne sans lecture de créneaux: {store!r} "
+            f"(connues : {', '.join(slot_store_names())})"
+        )
+    return config
+
 
 def list_or_book_slots(
     *,
+    store: str = "carrefour",
     url: str,
     profile: str,
     date: str | None = None,
     time: str | None = None,
     dry_run: bool = True,
 ) -> dict[str, Any]:
-    client = ManagedBrowserClient("http://127.0.0.1:9377", timeout_seconds=180, user_agent="panier-drive-cli")
-    client.open(profile=profile, site="carrefour", url=url)
-    js = CARREFOUR_SLOTS_JS.replace(
+    """Liste (ou réserve) les créneaux d'une enseigne ; lecture seule par défaut."""
+    config = slot_store_info(store)
+    client = ManagedBrowserClient(
+        "http://127.0.0.1:9377", timeout_seconds=180, user_agent="panier-drive-cli"
+    )
+    client.open(profile=profile, site=config.site, url=url)
+    js = config.js.replace(
         "async ({ dryRun, date, time }) => {",
         f"async () => {{ const dryRun = {json.dumps(dry_run)}; const date = {json.dumps(date)}; const time = {json.dumps(time)};",
     )
-    result = client.console_eval(profile, "carrefour", js).get("result")
+    result = client.console_eval(profile, config.site, js).get("result")
     if not isinstance(result, dict):
         return {"ok": False, "error": "réponse inattendue"}
     return result

@@ -17,6 +17,7 @@ from typer.testing import CliRunner
 import panier.slots as slots
 from panier.cli import app
 from panier.household import HouseholdProfile, save_household, set_active_household
+from panier.slots import SLOT_STORES, slot_store_info, slot_store_names
 
 RUNNER = CliRunner()
 
@@ -208,11 +209,57 @@ def test_cli_reports_unconfirmed_booking(
     assert "Réservation non confirmée" in result.output
 
 
-def test_cli_rejects_store_without_validated_slot_reading(tmp_path: Path) -> None:
-    result = _run(["--store", "leclerc", "--data-dir", str(tmp_path)])
+def test_cli_rejects_unknown_store(tmp_path: Path) -> None:
+    result = _run(["--store", "lidl", "--data-dir", str(tmp_path)])
 
     assert result.exit_code != 0
-    assert "pilote limité à carrefour" in result.output
+    assert "enseigne sans lecture de créneaux" in result.output
+    assert "carrefour" in result.output
+
+
+def test_cli_lists_leclerc_with_generic_reader(
+    tmp_path: Path, slot_calls: list[dict]
+) -> None:
+    save_household(
+        tmp_path,
+        HouseholdProfile(
+            name="montauroux",
+            store_urls={"leclerc": "https://fd2-courses.leclercdrive.fr/magasin-1-x"},
+            drive_accounts={"leclerc": "courses"},
+        ),
+    )
+    set_active_household(tmp_path, "montauroux")
+
+    result = _run(["--store", "leclerc", "--data-dir", str(tmp_path)])
+
+    assert result.exit_code == 0
+    # Leclerc partage le profil historique « courses » (pas courses-leclerc).
+    assert slot_calls[0]["profile"] == "courses"
+    assert slot_calls[0]["url"] == "https://fd2-courses.leclercdrive.fr/magasin-1-x"
+    assert "Lecteur générique (non validé en live)" in result.output
+
+
+def test_generic_reader_is_used_for_non_carrefour_stores(browser: type[FakeClient]) -> None:
+    slots.list_or_book_slots(
+        store="superu", url="https://www.coursesu.com/drive-superu-x", profile="courses-superu"
+    )
+
+    client = browser.instances[-1]
+    assert client.opened[0]["site"] == "superu"
+    profile, site, js = client.evals[-1]
+    assert (profile, site) == ("courses-superu", "superu")
+    assert "panier-generic-slots" in js
+
+
+def test_slot_store_registry_covers_the_five_drives() -> None:
+    assert slot_store_names() == ["auchan", "carrefour", "intermarche", "leclerc", "superu"]
+    assert slot_store_info("carrefour").validated_live is True
+    assert all(
+        not config.validated_live for name, config in SLOT_STORES.items() if name != "carrefour"
+    )
+    assert slot_store_info("super u").site == "superu"
+    with pytest.raises(ValueError):
+        slot_store_info("lidl")
 
 
 def test_cli_failure_exits_nonzero(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
