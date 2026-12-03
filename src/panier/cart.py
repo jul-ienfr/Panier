@@ -1082,6 +1082,29 @@ async ({ item, product, quantity, dryRun }) => {
     if (titleMatches) {
       addButton = productAddButtons.find((entry) => matchesAllTokens(entry.label))?.el || null;
     }
+    // Mesuré sur la fiche Carrefour (2026-12-03) : le bouton principal porte le
+    // libellé NU « Ajouter au panier » (aria-label identique), pas
+    // « Ajouter le produit … au panier ». Sans ce repli, `addable` restait faux
+    // et l'ajout n'était jamais tenté.
+    // Sécurité : on ne retient un libellé nu « …au panier » que si le h1 de la
+    // fiche correspond au produit demandé — les boutons « à une liste » sont
+    // exclus explicitement, et un produit frère ne peut pas passer.
+    if (!addButton && titleMatches) {
+      const nu = Array.from(document.querySelectorAll('button, [role=button]'))
+        .filter((el) => !el.disabled && el.getAttribute?.('aria-disabled') !== 'true')
+        .find((el) => {
+          // On teste chaque libellé SÉPARÉMENT : la fiche Carrefour porte
+          // aria-label="Ajouter au panier" ET innerText="Ajouter au panier".
+          // Les concaténer donnait « Ajouter au panier Ajouter au panier »,
+          // qui ne correspond à aucune ancre exacte.
+          const libelles = [el.getAttribute?.('aria-label') || '', el.innerText || '', el.getAttribute?.('title') || '']
+            .map((t) => t.replace(/\s+/g, ' ').trim())
+            .filter(Boolean);
+          if (libelles.some((t) => /\bliste\b/i.test(t))) return false;
+          return libelles.some((t) => /^ajouter au panier$/i.test(t));
+        });
+      if (nu) addButton = nu;
+    }
   } else {
     // Page de recherche : uniquement le bouton dont le libellé exact contient
     // tous les tokens. Pas de repli « carte » : un conteneur de grille mélange
