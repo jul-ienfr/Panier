@@ -27,7 +27,9 @@ AGENT_FALLBACK_DEFAULT_MAX_STEPS = 8
 #: Fragments d'URL attendus après un ajout panier réussi, par drive.
 _CART_URL_HINTS = {
     "leclerc": ("mon-panier", "panier"),
-    "auchan": ("panier", "cart"),
+    # Auchan : le panier reel est /checkout/cart/ (mesure live 2026-12-03) ;
+    # « panier » ne matche plus l'URL, « cart » garde le controle.
+    "auchan": ("cart", "panier"),
     "carrefour": ("cart", "panier"),
 }
 

@@ -3060,6 +3060,11 @@ def test_new_cart_run_id_is_unique_and_safe() -> None:
     assert all("/" not in run_id and ".." not in run_id for run_id in ids)
 
 
+def test_auchan_cart_url_is_the_real_checkout_path() -> None:
+    # Mesure live 2026-12-03 : /panier renvoie un 404 Auchan, /checkout/cart/ existe.
+    assert store_cart_url("auchan") == "https://www.auchan.fr/checkout/cart/"
+
+
 def test_cart_status_uses_store_cart_url(monkeypatch) -> None:
     navigated: list[str] = []
 

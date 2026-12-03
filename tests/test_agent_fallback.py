@@ -20,7 +20,8 @@ def test_goal_mentions_product_never_checkout() -> None:
 
 def test_expected_targets_cart_url() -> None:
     assert "panier" in af.cart_expected("leclerc")["urlContains"]
-    assert "panier" in af.cart_expected("auchan")["urlContains"]
+    # Auchan : /checkout/cart/ (verifie en live le 2026-12-03), donc « cart ».
+    assert "cart" in af.cart_expected("auchan")["urlContains"]
 
 
 def test_fallback_opt_in_default_off(monkeypatch) -> None:

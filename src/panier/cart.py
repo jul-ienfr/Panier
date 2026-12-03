@@ -86,7 +86,9 @@ def store_cart_url(store: str) -> str:
     if normalized == "leclerc":
         return f"{leclerc_store_base_url()}/detail-panier.aspx"
     if normalized == "auchan":
-        return "https://www.auchan.fr/panier"
+        # Verifie en live le 2026-12-03 : /panier renvoie une page 404 Auchan ;
+        # le panier reel est le tunnel /checkout/cart/.
+        return "https://www.auchan.fr/checkout/cart/"
     if normalized == "carrefour":
         return "https://www.carrefour.fr/cart"
     if normalized == "superu":
