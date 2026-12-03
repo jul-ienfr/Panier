@@ -1156,6 +1156,30 @@ async ({ item, product, quantity, dryRun }) => {
   let quantityAfter = null;
   let clicked = false;
   let error = null;
+  // Texte du drawer, ou '' s'il n'est pas encore rempli. Le drawer Carrefour
+  // existe avant d'être peuplé : lire sans attendre donnait un texte vide et
+  // faisait conclure « rien ajouté » alors que l'article était au panier.
+  const drawerTextNow = () => {
+    const d = document.querySelector('.basket-panel__drawer, [class*="basket-panel__drawer"]');
+    return norm(d?.innerText || '');
+  };
+  let inCartAfter = false;
+  const prouveDansPanier = async () => {
+    if (!(await openCart())) return false;
+    const texte = await waitFor(() => {
+      const t = drawerTextNow();
+      return t.length > 40 ? t : null;
+    }, 24);
+    if (!texte) return false;
+    const produits = wantedTokens.length > 0 && wantedTokens.every((t) => texte.includes(t));
+    const montant = /\d+[.,]\d{2}\s*€/.test(texte);
+    const retirer = Array.from(document.querySelectorAll('button[aria-label]')).some((b) => {
+      const l = norm(b.getAttribute('aria-label') || '');
+      return l.startsWith('retirer ') && wantedTokens.length > 0
+        && wantedTokens.every((t) => l.includes(t));
+    });
+    return retirer || (produits && montant);
+  };
   if (addable && !dryRun) {
     try {
       if (await openCart()) {
@@ -1167,6 +1191,7 @@ async ({ item, product, quantity, dryRun }) => {
       if (await openCart()) {
         quantityAfter = quantityFor();
       }
+      inCartAfter = await prouveDansPanier();
     } catch (err) {
       error = err?.message || String(err);
     }
@@ -1191,7 +1216,13 @@ async ({ item, product, quantity, dryRun }) => {
     item, product, url: location.href,
     catalog_found: catalogFound,
     addable,
-    inserted: clicked && !error && changed,
+    // `inserted` = le clic a eu lieu ET le panier contient le produit.
+    // Le seul changement de compteur ne suffit pas : Carrefour ne met pas
+    // toujours l'en-tête à jour dans la fenêtre d'attente, et le drawer peut
+    // être peuplé après coup (mesuré le 2026-12-03 : article bien présent,
+    // `changed_after_click: false`).
+    inserted: clicked && !error && (changed || inCartAfter),
+    in_cart_after: inCartAfter,
     clicked,
     changed_after_click: changed,
     cart_count_before: beforeCount,
