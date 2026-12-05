@@ -469,6 +469,23 @@ async ({ expected = [], store = null }) => {
       actual_lines: actualLines.map(({ tokens: _tokens, normalized: _normalized, ...line }) => line),
       expected_matches: expectedMatches,
       visible_text_excerpt: visibleDrawerText.slice(0, 320) || pageText.slice(0, 320),
+      // Minimum de commande : « Plus que 12,00 € pour compléter la commande »
+      // avec un sous-total de 3,00 € ⇒ minimum 15,00 €. Mesuré, pas déclaré.
+      ...(() => {
+        // Le drawer est parfois vide au moment de la lecture (rendu différé) :
+        // la phrase est alors dans le texte de page. On cherche dans les deux.
+        const texte = `${visibleDrawerText} ${pageText}`;
+        const reste = texte.match(/plus que\s*([\d]+[.,][\d]{2})\s*€\s*pour compl[eé]ter/i);
+        const sous = texte.match(/sous-total\s*([\d]+[.,][\d]{2})\s*€/i);
+        if (!reste || !sous) return { min_order_eur: null, subtotal_eur: sous ? Number(sous[1].replace(',', '.')) : null };
+        const resteNum = Number(reste[1].replace(',', '.'));
+        const sousNum = Number(sous[1].replace(',', '.'));
+        // Arrondi au centime : 3,00 + 12,00 = 15,00.
+        return {
+          min_order_eur: Math.round((sousNum + resteNum) * 100) / 100,
+          subtotal_eur: sousNum,
+        };
+      })(),
     };
   }
 

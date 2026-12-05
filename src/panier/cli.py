@@ -1340,8 +1340,14 @@ def _carrefour_cart_status_via_drawer(
 
     payload = _unwrap_browser_payload(browser.console_eval(CARREFOUR_CART_LABELS_JS).data)
     labels = payload.get("labels") if isinstance(payload, dict) else []
+    texte_drawer = (payload or {}).get("drawer_text") if isinstance(payload, dict) else ""
+    extra = minimum_depuis_texte(texte_drawer or "")
     return _status_from_labels(
-        store, lines, list(labels or []), landed or (payload or {}).get("url", "")
+        store,
+        lines,
+        list(labels or []),
+        landed or (payload or {}).get("url", ""),
+        extra=extra,
     )
 
 
@@ -1502,14 +1508,22 @@ SUPERU_CART_LABELS_JS = r"""
 """
 
 CARREFOUR_CART_LABELS_JS = r"""
-() => ({
-  url: location.href,
-  labels: Array.from(document.querySelectorAll('button[aria-label]'))
-    .map((b) => (b.getAttribute('aria-label') || ''))
-    .filter((label) => /^Supprimer .+ du panier$/i.test(label))
-    .map((label) => label.replace(/^Supprimer\s+/i, '').replace(/\s+du panier$/i, '').trim())
-    .filter(Boolean)
-})
+() => {
+  const drawer = document.querySelector('.basket-panel__drawer, [class*="basket-panel__drawer"]');
+  const texte = (node) => (node?.innerText || node?.textContent || '').replace(/\s+/g, ' ').trim();
+  return {
+    url: location.href,
+    labels: Array.from(document.querySelectorAll('button[aria-label]'))
+      .map((b) => (b.getAttribute('aria-label') || ''))
+      .filter((label) => /^Supprimer .+ du panier$/i.test(label))
+      .map((label) => label.replace(/^Supprimer\s+/i, '').replace(/\s+du panier$/i, '').trim())
+      .filter(Boolean),
+    // Texte du drawer : porte le minimum de commande (« Plus que 12,00 €
+    // pour compléter la commande ») et le sous-total. Sans lui, le minimum
+    // restait déclaré à 0 et le classement « moins cher » était faux.
+    drawer_text: texte(drawer).slice(0, 1600),
+  };
+}
 """
 
 SUPERU_REMOVE_LINE_JS = r"""
@@ -1546,8 +1560,34 @@ async ({ tokens, dryRun }) => {
 """
 
 
+def minimum_depuis_texte(texte: str) -> dict:
+    """Minimum de commande déduit du drawer Carrefour.
+
+    « Plus que 12,00 € pour compléter la commande » + « Sous-total 3,00 € »
+    ⇒ minimum 15,00 €. Rend `{min_order_eur, subtotal_eur}` ou des `None`.
+    """
+    import re
+
+    t = " ".join(str(texte or "").split())
+    sous = re.search(r"sous-total\s*(\d+[.,]\d{2})\s*€", t, re.IGNORECASE)
+    reste = re.search(r"plus que\s*(\d+[.,]\d{2})\s*€\s*pour compl[ée]ter", t, re.IGNORECASE)
+    if not sous or not reste:
+        return {"min_order_eur": None, "subtotal_eur": None}
+    sous_num = float(sous.group(1).replace(",", "."))
+    reste_num = float(reste.group(1).replace(",", "."))
+    return {
+        "min_order_eur": round(sous_num + reste_num, 2),
+        "subtotal_eur": sous_num,
+    }
+
+
 def _status_from_labels(
-    store: str, lines: list[CartLine], labels: list[str], url: str, blocked_by: str | None = None
+    store: str,
+    lines: list[CartLine],
+    labels: list[str],
+    url: str,
+    blocked_by: str | None = None,
+    extra: dict | None = None,
 ) -> dict:
     """Statut panier à partir des libellés d'articles réellement présents."""
     actual_lines = [{"text": label[:280], "quantity": None} for label in labels]
@@ -1591,6 +1631,7 @@ def _status_from_labels(
         },
         "actual_lines": actual_lines,
         "expected_matches": expected_matches,
+        **(extra or {}),
     }
 
 
