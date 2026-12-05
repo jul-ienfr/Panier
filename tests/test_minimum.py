@@ -7,7 +7,7 @@ classement « moins cher » pouvait désigner un drive inatteignable.
 
 from __future__ import annotations
 
-from panier.cli import minimum_depuis_texte
+from panier.cli import minimum_depuis_texte, total_depuis_texte
 
 
 def test_minimum_deduit_du_drawer():
@@ -33,3 +33,15 @@ def test_sans_phrase_de_minimum_on_ne_devine_pas():
 
 def test_texte_vide():
     assert minimum_depuis_texte("") == {"min_order_eur": None, "subtotal_eur": None}
+
+
+def test_total_lu_sur_le_drawer():
+    assert total_depuis_texte("Voir mon panier 3,70 €") == {"total_eur": 3.7}
+
+
+def test_total_lu_sur_le_recapitulatif():
+    assert total_depuis_texte("Total à payer : 1,85 €") == {"total_eur": 1.85}
+
+
+def test_total_absent_n_est_pas_zero():
+    assert total_depuis_texte("Mon panier est vide") == {"total_eur": None}

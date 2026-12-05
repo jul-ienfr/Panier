@@ -1341,7 +1341,7 @@ def _carrefour_cart_status_via_drawer(
     payload = _unwrap_browser_payload(browser.console_eval(CARREFOUR_CART_LABELS_JS).data)
     labels = payload.get("labels") if isinstance(payload, dict) else []
     texte_drawer = (payload or {}).get("drawer_text") if isinstance(payload, dict) else ""
-    extra = minimum_depuis_texte(texte_drawer or "")
+    extra = {**minimum_depuis_texte(texte_drawer or ""), **total_depuis_texte(texte_drawer or "")}
     return _status_from_labels(
         store,
         lines,
@@ -1558,6 +1558,26 @@ async ({ tokens, dryRun }) => {
   return { found: true, removable: true, removed: !still, clicks: 1, error: null };
 }
 """
+
+
+def total_depuis_texte(texte: str) -> dict:
+    """Total du panier affiché par le drawer Carrefour.
+
+    « Voir mon panier 3,70 € » ou « Total à payer : 3,70 € ». Rend
+    `{"total_eur": 3.7}` ou `{"total_eur": None}` — jamais 0 par défaut.
+    """
+    import re
+
+    t = " ".join(str(texte or "").split())
+    for motif in (
+        r"voir mon panier\s*(\d+[.,]\d{2})\s*€",
+        r"total\s*(?:à\s*)?payer\s*:?\s*(\d+[.,]\d{2})\s*€",
+        r"sous-total\s*(\d+[.,]\d{2})\s*€",
+    ):
+        m = re.search(motif, t, re.IGNORECASE)
+        if m:
+            return {"total_eur": float(m.group(1).replace(",", "."))}
+    return {"total_eur": None}
 
 
 def minimum_depuis_texte(texte: str) -> dict:
