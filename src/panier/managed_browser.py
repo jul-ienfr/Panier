@@ -9,6 +9,8 @@ import time
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+from panier.managed_browser_shim import PROFILE_ENGINES
+
 
 class ManagedBrowserError(RuntimeError):
     """Erreur opérateur-safe pour l'adapter Managed Browser."""
@@ -64,6 +66,11 @@ def _default_command() -> str:
 
 DEFAULT_BASE_URL = "http://127.0.0.1:9377"
 
+# Profils dont le navigateur tourne sur un moteur non par défaut (config Managed Browser).
+# Le SDK n'expose pas `engine` sur console_eval : sans ce relais, Auchan
+# (profil courses-auchan en cloakbrowser) répondait « No tabs available ».
+# Le mapping est partagé avec le shim (échappatoire CLI).
+
 
 def _sdk_base_url() -> str:
     return os.environ.get("PANIER_MANAGED_BROWSER_URL", DEFAULT_BASE_URL).rstrip("/")
@@ -101,6 +108,7 @@ class ManagedBrowserClient:
     ) -> None:
         self.profile = profile
         self.site = site
+        self.engine = PROFILE_ENGINES.get(self.profile)
         explicit_command = command or os.environ.get("PANIER_MANAGED_BROWSER_COMMAND")
         self.command = explicit_command
         self.runner = runner
@@ -171,11 +179,33 @@ class ManagedBrowserClient:
             raise ManagedBrowserError(f"Managed Browser : SDK absent ({exc})") from exc
 
         try:
+            if self.engine:
+                return self._sdk.open(
+                    profile=self.profile, url=url, site=self.site, engine=self.engine
+                )
             return self._sdk.open(profile=self.profile, url=url)
         except TabConflict as exc:
             return exc.body if isinstance(exc.body, dict) else {"detail": {"tab_id": exc.tab_id}}
         except Exception as exc:
             raise self._translate(exc) from None
+
+    def _sdk_console_eval(self, expression: str, tab_id: str | None) -> dict[str, Any]:
+        """Évalue dans le moteur du profil quand il diffère du moteur par défaut.
+
+        Le SDK n'accepte pas `engine` sur `console_eval` ; on passe alors par
+        `post` générique avec le même payload pour les profils cloakbrowser.
+        """
+        if self.engine:
+            payload: dict[str, Any] = {
+                "profile": self.profile,
+                "site": self.site,
+                "expression": expression,
+                "engine": self.engine,
+            }
+            if tab_id is not None:
+                payload["tab_id"] = tab_id
+            return self._sdk.post("/console/eval", payload)
+        return self._sdk.console_eval(self.profile, self.site, expression, tab_id=tab_id)
 
     def console_eval(self, expression: str, tab_id: str | None = None) -> BrowserCommandResult:
         args = ["console", "eval", "--expression", expression]
@@ -183,7 +213,7 @@ class ManagedBrowserClient:
             args.extend(["--tab-id", tab_id])
         try:
             if self.command is None and getattr(self, "_sdk", None) is not None:
-                data = self._sdk.console_eval(self.profile, self.site, expression, tab_id=tab_id)
+                data = self._sdk_console_eval(expression, tab_id)
                 return BrowserCommandResult(action="console", data=data)
             return self._run(args)
         except ManagedBrowserError as exc:
@@ -196,7 +226,7 @@ class ManagedBrowserClient:
             if self.command is None and getattr(self, "_sdk", None) is not None:
                 return BrowserCommandResult(
                     action="console",
-                    data=self._sdk.console_eval(self.profile, self.site, expression, tab_id=tab_id),
+                    data=self._sdk_console_eval(expression, tab_id),
                 )
             return self._run(args)
         except Exception as exc:

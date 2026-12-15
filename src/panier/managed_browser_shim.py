@@ -30,6 +30,11 @@ import urllib.request
 
 DEFAULT_BASE_URL = "http://127.0.0.1:9377"
 
+# Profils dont le navigateur tourne sur un moteur non par défaut (config Managed Browser).
+# Sans `engine`, le daemon cherche un onglet du moteur par défaut et répond
+# « No tabs available » pour Auchan (profil courses-auchan en cloakbrowser).
+PROFILE_ENGINES: dict[str, str] = {"courses-auchan": "cloakbrowser"}
+
 _SUBCOMMAND_ROUTES = {
     ("profile", "status"): "/managed/profiles/{profile}/status",
     ("lifecycle", "open"): "/managed/cli/open",
@@ -104,6 +109,9 @@ def build_payload(
     if command == ("profile", "status"):
         return route.format(profile=profile), {}
     payload: dict[str, object] = {"profile": profile, "site": site}
+    engine = PROFILE_ENGINES.get(profile)
+    if engine:
+        payload["engine"] = engine
     if "url" in options:
         payload["url"] = options["url"]
     if command == ("console", "eval"):
