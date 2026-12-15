@@ -5950,14 +5950,26 @@ def cart_add(
     except FileNotFoundError as exc:
         raise typer.BadParameter(str(exc)) from exc
     if run.action == "remove":
+        if _json_ca:
+            echo_json(
+                {
+                    "error": "ce run est une suppression; relance cart add avec un run d'ajout",
+                    "action": "add",
+                    "run_id": run_id,
+                    "run_action": run.action,
+                }
+            )
+            raise typer.Exit(code=1)
         raise typer.BadParameter("ce run est une suppression; relance cart add avec un run d'ajout")
-    echo_cart_plan(run.grouped_lines, action="add")
+    if not _json_ca:
+        echo_cart_plan(run.grouped_lines, action="add")
     results = _run_cart_action(
         "add",
         run.grouped_lines,
         profile=profile,
         browser_command=browser_command,
         dry_run=cart_dry_run,
+        quiet=_json_ca,
         data_dir=data_dir,
     )
     path = _persist_cart_run(
@@ -5999,16 +6011,28 @@ def cart_remove(
     except FileNotFoundError as exc:
         raise typer.BadParameter(str(exc)) from exc
     if run.action == "add":
+        if _json_cr:
+            echo_json(
+                {
+                    "error": "ce run est un ajout; relance cart remove avec un run de suppression",
+                    "action": "remove",
+                    "run_id": run_id,
+                    "run_action": run.action,
+                }
+            )
+            raise typer.Exit(code=1)
         raise typer.BadParameter(
             "ce run est un ajout; relance cart remove avec un run de suppression"
         )
-    echo_cart_plan(run.grouped_lines, action="remove")
+    if not _json_cr:
+        echo_cart_plan(run.grouped_lines, action="remove")
     results = _run_cart_action(
         "remove",
         run.grouped_lines,
         profile=profile,
         browser_command=browser_command,
         dry_run=cart_dry_run,
+        quiet=_json_cr,
         data_dir=data_dir,
     )
     path = _persist_cart_run(
