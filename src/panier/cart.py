@@ -359,8 +359,21 @@ async ({ expected = [], store = null }) => {
     .toLowerCase();
   const tokens = (value) => norm(value).split(/[^a-z0-9]+/).filter((token) => token.length >= 3);
   const textOf = (node) => (node?.innerText || node?.textContent || '').replace(/\s+/g, ' ').trim();
-  const pageText = [document.title || '', document.body?.innerText || ''].join(' ').slice(0, 6000);
-  const blockedBy = /captcha-delivery|datadome|captcha|robot|verification/i.test(pageText) ? 'anti_bot_challenge' : null;
+  // Le libellé du bouton de compte peut être porté par un contrôle dont
+  // innerText ne l'expose pas (mesuré sur Courses U : bouton « Se connecter »).
+  const controlsText = Array.from(document.querySelectorAll('button, a, [role="button"]'))
+    .map((e) => [e.innerText || e.textContent || '', e.getAttribute('aria-label') || ''].join(' '))
+    .join(' ');
+  const pageText = [document.title || '', document.body?.innerText || '', controlsText].join(' ').slice(0, 8000);
+  // Session déconnectée : un appel à se connecter est visible et rien ne montre
+  // un compte connecté (nom affiché ou déconnexion). Sans cela, un panier vide
+  // montré à un visiteur anonyme passait pour lisible et la session était
+  // déclarée « connectée » (mesuré sur Leclerc, Carrefour et Courses U).
+  const loginCta = /\b(me connecter|se connecter|connectez-vous|identifiez-vous|s['’]identifier|cr[ée]er (mon|un) compte)\b/i.test(pageText);
+  const loggedInHint = /\bbonjour\s+[a-zà-ÿ][a-zà-ÿ'’-]{1,30}|\b(me |se )?d[ée]connect(er|ez|ion)\b/i.test(pageText);
+  const loginRequiredFromPage = loginCta && !loggedInHint;
+  const antiBot = /captcha-delivery|datadome|captcha|robot|verification/i.test(pageText);
+  const blockedBy = antiBot ? 'anti_bot_challenge' : loginRequiredFromPage ? 'login_required' : null;
 
   // Carrefour : le panier réel est un drawer sur la page drive/magasin.
   // /cart renvoie une page d'erreur ; on lit donc le drawer si présent.
@@ -455,7 +468,7 @@ async ({ expected = [], store = null }) => {
       };
     });
     return {
-      ok: true,
+      ok: !blockedBy,
       mode: 'read_only_cart_status',
       store,
       url: location.href,
@@ -549,7 +562,7 @@ async ({ expected = [], store = null }) => {
       };
     });
     return {
-      ok: true,
+      ok: !blockedBy,
       mode: 'read_only_cart_status',
       store,
       url: location.href,

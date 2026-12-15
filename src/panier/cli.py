@@ -831,6 +831,30 @@ async ({ tokens, dryRun }) => {
 CARREFOUR_OPEN_CART_JS = r"""
 async () => {
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const normText = (value) => String(value || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
+  // Le header est hydraté en JS : au retour de navigate, innerText peut être
+  // vide ou partiel. On lit aussi le texte et l'aria-label des contrôles
+  // (liens/boutons), où « Me connecter » / « Se connecter » apparaît même
+  // quand innerText ne l'expose pas encore.
+  const controlsText = () => Array.from(document.querySelectorAll('button, a, [role="button"]'))
+    .map((e) => [e.innerText || e.textContent || '', e.getAttribute('aria-label') || ''].join(' '))
+    .join(' ');
+  const pageText = () => normText([document.title || '', document.body?.innerText || '', controlsText()].join(' '));
+  const isLoggedOut = () => {
+    const text = pageText();
+    const loginCta = /\b(me connecter|se connecter|connectez-vous|identifiez-vous|s['’]identifier|creer (mon|un) compte)\b/.test(text);
+    const loggedInHint = /\bbonjour\s+[a-z][a-z' -]{1,30}|\b(me |se )?deconnect(er|ez|ion)\b/.test(text);
+    return loginCta && !loggedInHint;
+  };
+  const loginRequired = () => ({
+    open: false,
+    login_required: true,
+    error: "session non connectée : le panier réel n'est pas lisible (Carrefour)",
+  });
   const waitFor = async (fn, tries) => {
     for (let i = 0; i < tries; i += 1) {
       const value = fn();
@@ -846,14 +870,26 @@ async () => {
       || all.find((e) => /mon panier/i.test(e.getAttribute('aria-label') || ''));
   };
   const drawer = () => document.querySelector('.basket-panel__drawer, [class*="basket-panel__drawer"]');
-  if (drawer()) return { open: true, already: true };
+  // Page drive publique quand la session est déconnectée : le drawer s'ouvre
+  // mais son panier est celui d'un visiteur. On refuse de le lire comme un
+  // vrai panier vide (mesuré le 2026-12-15 : « Connectez-vous… Me connecter »).
+  const signal = await waitFor(() => (isLoggedOut() ? 'logged_out' : (findBtn() ? 'ready' : null)), 40);
+  if (signal === 'logged_out') return loginRequired();
+  if (drawer()) {
+    if (isLoggedOut()) return loginRequired();
+    return { open: true, already: true };
+  }
   // L'en-tête est hydraté en JS : cliquer trop tôt ne fait rien.
-  let btn = await waitFor(findBtn, 32);
+  let btn = signal === 'ready' ? findBtn() : null;
   if (!btn) return { open: false, error: 'bouton panier introuvable' };
   for (let attempt = 0; attempt < 3; attempt += 1) {
     btn.click();
     const opened = await waitFor(drawer, 12);
-    if (opened) return { open: true, already: false };
+    if (opened) {
+      await sleep(300);
+      if (isLoggedOut()) return loginRequired();
+      return { open: true, already: false };
+    }
     btn = findBtn() || btn;
   }
   return { open: false, error: 'drawer panier non ouvert' };
@@ -891,9 +927,7 @@ def _carrefour_cart_remove_flow(
     line_results: list[dict] = []
     for line in lines:
         tokens = [
-            token
-            for token in normalize_name(line.product or line.item).split()
-            if len(token) >= 3
+            token for token in normalize_name(line.product or line.item).split() if len(token) >= 3
         ]
         expression = f"({CARREFOUR_REMOVE_LINE_JS})({json.dumps({'tokens': tokens, 'dryRun': dry_run}, ensure_ascii=False)})"
         raw = browser.console_eval(expression).data
@@ -1169,9 +1203,7 @@ def echo_cart_flow_result(
             continue
         target = entry.get("item") or entry.get("product")
         qty = entry.get("cart_quantity_after")
-        typer.echo(
-            f"  Déjà au panier {target}: quantité déjà {qty}, aucun ajout supplémentaire."
-        )
+        typer.echo(f"  Déjà au panier {target}: quantité déjà {qty}, aucun ajout supplémentaire.")
     if value.get("requires_live_flow"):
         typer.echo(
             "  Attention: le clic réel d'ajout panier n'est pas encore "
@@ -1185,9 +1217,7 @@ def _echo_login_hint_if_blocked(store: str, value: dict, profile: str) -> None:
     raw = value.get("line_results")
     rows = raw if isinstance(raw, list) else []
     blockers = {
-        row.get("blocked_by")
-        for row in rows
-        if isinstance(row, dict) and row.get("blocked_by")
+        row.get("blocked_by") for row in rows if isinstance(row, dict) and row.get("blocked_by")
     }
     mb_profile = managed_browser_profile_for_drive(profile, store)
     if "anti_bot_challenge" in blockers and "login_required" not in blockers:
@@ -1320,6 +1350,19 @@ def _carrefour_cart_status_via_drawer(
         }
 
     opened = _unwrap_browser_payload(browser.console_eval(CARREFOUR_OPEN_CART_JS).data)
+    if isinstance(opened, dict) and opened.get("login_required"):
+        return {
+            "ok": False,
+            "mode": "read_only_cart_status",
+            "store": store,
+            "url": landed or store_url,
+            "blocked_by": "login_required",
+            "message": opened.get("error")
+            or "session non connectée : le panier réel n'est pas lisible",
+            "counts": {},
+            "actual_lines": [],
+            "expected_matches": [],
+        }
     if not isinstance(opened, dict) or not opened.get("open"):
         return {
             "ok": False,
@@ -1436,6 +1479,29 @@ INTERMARCHE_CART_PAGE = "https://www.intermarche.com/"
 
 INTERMARCHE_OPEN_CART_JS = r"""
 async () => {
+  const normText = (value) => String(value || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
+  // Visiteur anonyme : le header affiche le bouton « S’inscrire » (et « Compte »
+  // sans nom ni déconnexion). Sans ce test, la page d'accueil publique passait
+  // pour une session connectée et son panier vide était lu comme un vrai panier.
+  const controlsText = () => Array.from(document.querySelectorAll('button, a, [role="button"]'))
+    .map((e) => [e.innerText || e.textContent || '', e.getAttribute('aria-label') || ''].join(' '))
+    .join(' ');
+  const pageText = () => normText([document.title || '', document.body?.innerText || '', controlsText()].join(' '));
+  const accountState = () => {
+    const text = pageText();
+    const signupCta = /\bs['’]inscrire\b/.test(text);
+    const loggedInHint = /\bbonjour\s+[a-z][a-z' -]{1,30}|\b(me |se )?deconnect(er|ez|ion)\b/.test(text);
+    return { loggedOut: signupCta && !loggedInHint, loggedIn: loggedInHint };
+  };
+  const loginRequired = () => ({
+    open: false,
+    login_required: true,
+    error: "session non connectée : le panier réel n'est pas lisible (Intermarché)",
+  });
   const drawer = () => document.querySelector('dialog#mini-cart-id');
   const findBtn = () => Array.from(document.querySelectorAll('button,[role=button]'))
     .find((b) => (b.getAttribute('aria-label') || '').trim() === 'Panier');
@@ -1448,14 +1514,25 @@ async () => {
     return null;
   };
   if (drawer()?.hasAttribute('open')) return { open: true, already: true };
-  // La page est hydratée en JS : cliquer avant les listeners ne fait rien.
+  // La page est hydratée en JS : cliquer avant les listeners ne fait rien, et
+  // le header compte peut apparaître après le bouton Panier. On attend les deux.
+  const signal = await waitFor(() => {
+    const account = accountState();
+    if (account.loggedOut) return 'logged_out';
+    if (findBtn() && account.loggedIn) return 'ready';
+    return null;
+  }, 32);
+  if (signal === 'logged_out') return loginRequired();
   let btn = findBtn();
   if (!btn) btn = await waitFor(findBtn, 32);
   if (!btn) return { open: false, error: 'bouton Panier introuvable' };
   for (let attempt = 0; attempt < 3; attempt += 1) {
     btn.click();
     const opened = await waitFor(() => drawer()?.hasAttribute('open'), 12);
-    if (opened) return { open: true, already: false };
+    if (opened) {
+      if (accountState().loggedOut) return loginRequired();
+      return { open: true, already: false };
+    }
     btn = findBtn() || btn;
   }
   return { open: false, error: 'drawer panier non ouvert' };
@@ -1475,6 +1552,19 @@ def _intermarche_cart_status(
     nav = browser.navigate(INTERMARCHE_CART_PAGE)
     landed = (getattr(nav, "data", None) or {}).get("url") or INTERMARCHE_CART_PAGE
     opened = _unwrap_browser_payload(browser.console_eval(INTERMARCHE_OPEN_CART_JS).data)
+    if isinstance(opened, dict) and opened.get("login_required"):
+        return {
+            "ok": False,
+            "mode": "read_only_cart_status",
+            "store": store,
+            "url": landed,
+            "blocked_by": "login_required",
+            "message": opened.get("error")
+            or "session non connectée : le panier réel n'est pas lisible",
+            "counts": {},
+            "actual_lines": [],
+            "expected_matches": [],
+        }
     if not isinstance(opened, dict) or not opened.get("open"):
         reason = opened.get("error") if isinstance(opened, dict) else None
         return {
@@ -1499,12 +1589,40 @@ def _intermarche_cart_status(
 
 
 SUPERU_CART_LABELS_JS = r"""
-() => ({
-  url: location.href,
-  labels: Array.from(document.querySelectorAll('button[aria-label^="Retirer une quantité de"]'))
-    .map((b) => (b.getAttribute('aria-label') || '').replace(/^Retirer une quantité de\s*/i, '').trim())
-    .filter(Boolean)
-})
+async () => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const normText = (value) => String(value || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
+  // « Se connecter » est un bouton du header dont innerText n'expose pas
+  // toujours le libellé : on lit aussi le texte/aria-label des contrôles.
+  const controlsText = () => Array.from(document.querySelectorAll('button, a, [role="button"]'))
+    .map((e) => [e.innerText || e.textContent || '', e.getAttribute('aria-label') || ''].join(' '))
+    .join(' ');
+  const pageText = () => normText([document.title || '', document.body?.innerText || '', controlsText()].join(' '));
+  const state = () => {
+    const text = pageText();
+    const loginCta = /\b(me connecter|se connecter|connectez-vous|identifiez-vous|s['’]identifier|creer (mon|un) compte)\b/.test(text);
+    const loggedInHint = /\bbonjour\s+[a-z][a-z' -]{1,30}|\b(me |se )?deconnect(er|ez|ion)\b/.test(text);
+    const labels = Array.from(document.querySelectorAll('button[aria-label^="Retirer une quantité de"]'))
+      .map((b) => (b.getAttribute('aria-label') || '').replace(/^Retirer une quantité de\s*/i, '').trim())
+      .filter(Boolean);
+    return { url: location.href, login_required: loginCta && !loggedInHint, labels };
+  };
+  // Hydratation JS : attendre que le header (compte) ou les lignes panier
+  // soient rendus avant de conclure, sinon la page vide passait pour connectée.
+  for (let i = 0; i < 24; i += 1) {
+    const current = state();
+    if (current.login_required || current.labels.length > 0) return current;
+    const text = pageText();
+    if (/\bbonjour\s+[a-z]|\b(me |se )?deconnect/.test(text)) return current;
+    if (i === 23) return current;
+    await sleep(250);
+  }
+  return state();
+}
 """
 
 CARREFOUR_CART_LABELS_JS = r"""
@@ -1655,9 +1773,7 @@ def _status_from_labels(
     }
 
 
-def _superu_cart_status(
-    browser: ManagedBrowserClient, store: str, lines: list[CartLine]
-) -> dict:
+def _superu_cart_status(browser: ManagedBrowserClient, store: str, lines: list[CartLine]) -> dict:
     nav = browser.navigate("https://www.coursesu.com/panier")
     landed = (getattr(nav, "data", None) or {}).get("url") or ""
     if _LOGIN_URL_RE.search(landed):
@@ -1673,6 +1789,18 @@ def _superu_cart_status(
             "expected_matches": [],
         }
     payload = _unwrap_browser_payload(browser.console_eval(SUPERU_CART_LABELS_JS).data)
+    if isinstance(payload, dict) and payload.get("login_required"):
+        return {
+            "ok": False,
+            "mode": "read_only_cart_status",
+            "store": store,
+            "url": landed or payload.get("url", ""),
+            "blocked_by": "login_required",
+            "message": "session non connectée : le panier réel n'est pas lisible",
+            "counts": {},
+            "actual_lines": [],
+            "expected_matches": [],
+        }
     labels = payload.get("labels") if isinstance(payload, dict) else []
     return _status_from_labels(store, lines, list(labels or []), landed or payload.get("url", ""))
 
@@ -2631,7 +2759,9 @@ def cache_show(
         state = "PÉRIMÉ" if info["stale"] else "frais"
         age = info["age_h"]
         age_txt = "âge inconnu" if age is None else f"{age:.1f} h"
-        typer.echo(f"- {store}: {info['offers']} offres, {age_txt} ({state}, TTL {info['ttl_hours']:.0f} h)")
+        typer.echo(
+            f"- {store}: {info['offers']} offres, {age_txt} ({state}, TTL {info['ttl_hours']:.0f} h)"
+        )
     for offer in offers:
         typer.echo(
             f"  {offer['item']}: {offer['product']} — {offer['store']} — {offer['price']:.2f} €"
@@ -3001,7 +3131,7 @@ def doctor_drive(
             typer.echo(f"  - {title}")
     else:
         _echo_cart_status(normalized, status)
-    if normalized == "leclerc" and status.get("blocked_by"):
+    if normalized == "leclerc" and status.get("blocked_by") == "anti_bot_challenge":
         typer.echo(
             "Leclerc: session/drive bloqué par anti-bot; ajout panier live non validable.", err=True
         )
@@ -4820,11 +4950,16 @@ def _collect_zone_drives(
 @drive_app.command("slots")
 def drive_slots(
     store: Annotated[
-        str, typer.Option("--store", help="Enseigne: carrefour, leclerc, superu, auchan, intermarche")
+        str,
+        typer.Option("--store", help="Enseigne: carrefour, leclerc, superu, auchan, intermarche"),
     ] = "carrefour",
-    date: Annotated[str | None, typer.Option("--date", help="Jour à réserver, ex. 'Mar 1 Déc'")] = None,
+    date: Annotated[
+        str | None, typer.Option("--date", help="Jour à réserver, ex. 'Mar 1 Déc'")
+    ] = None,
     time: Annotated[str | None, typer.Option("--time", help="Créneau, ex. '09:30 - 10:00'")] = None,
-    confirm: Annotated[bool, typer.Option("--confirm", help="Réserver réellement le créneau")] = False,
+    confirm: Annotated[
+        bool, typer.Option("--confirm", help="Réserver réellement le créneau")
+    ] = False,
     profile: Annotated[str, typer.Option("--profile")] = "courses",
     data_dir: Annotated[Path, typer.Option("--data-dir")] = DEFAULT_DATA_DIR,
     output_format: OutputFormat = "text",
@@ -4887,7 +5022,9 @@ def drive_slots(
         typer.echo("Lecture seule : ajoutez --date/--time et --confirm pour réserver.")
     else:
         typer.echo(
-            f"Créneau réservé: {date} {time}" if result.get("booked") else "Réservation non confirmée"
+            f"Créneau réservé: {date} {time}"
+            if result.get("booked")
+            else "Réservation non confirmée"
         )
 
 
