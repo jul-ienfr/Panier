@@ -60,6 +60,11 @@ class HouseholdProfile(BaseModel):
     split_min_savings_percent: float | None = None
     notes: str | None = None
     preferences: FoodProfile = Field(default_factory=FoodProfile)
+    # Marqueur de présence : true = le foyer a un bloc `preferences` explicite
+    # (même vide = tout décoché) ; false = jamais configuré, le CLI a matérialisé
+    # le défaut `FoodProfile()`. Sans ce marqueur, un foyer neuf et un foyer
+    # dont tout a été décoché rendent les mêmes 7 listes vides.
+    preferences_configured: bool = False
 
     @field_validator("name")
     @classmethod
@@ -235,6 +240,10 @@ def load_household(data_dir: Path, name: str) -> HouseholdProfile:
     if not path.exists():
         raise HouseholdError(f"foyer introuvable : {slugify(name)}")
     payload = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    if isinstance(payload, dict) and "preferences_configured" not in payload:
+        # Fichiers antérieurs au marqueur : un bloc `preferences` écrit dans le
+        # YAML valait configuration explicite ; son absence = jamais configuré.
+        payload = {**payload, "preferences_configured": "preferences" in payload}
     return HouseholdProfile.model_validate(payload)
 
 

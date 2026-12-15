@@ -231,6 +231,9 @@ def save_effective_profile(data_dir: Path, profile: FoodProfile) -> Path:
     active = load_active_household(data_dir)
     if active is not None:
         active.preferences = profile
+        # Toute écriture passe par ici (ajout, retrait, reset, import) : le bloc
+        # `preferences` devient explicite, même quand il est vide (tout décoché).
+        active.preferences_configured = True
         return save_household(data_dir, active)
     path = profile_path(data_dir)
     dump_yaml(path, profile)
@@ -3324,6 +3327,7 @@ def profile_create(
         split_min_savings_percent=split_min_savings_percent,
         notes=notes,
         preferences=preferences,
+        preferences_configured=bool(from_base),
     )
     saved = save_household(data_dir, household)
     if normalize_output_format(output_format) == "json":
