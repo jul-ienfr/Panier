@@ -33,6 +33,7 @@ from panier.drive import (
     drive_search_url,
     open_drive_searches,
 )
+from panier.household import STORE_URL_ENV_VARS
 from panier.managed_browser import ManagedBrowserClient, ManagedBrowserError
 from panier.models import FoodProfile, Pantry, PriceMode, Recipe, ShoppingItem, StoreOffer
 from panier.nutrition import score_recipe_balance
@@ -57,6 +58,12 @@ def _pin_leclerc_store_url(monkeypatch):
         "PANIER_LECLERC_STORE_URL",
         "https://fd2-courses.leclercdrive.fr/magasin-027411-001261-ville-la-grand-annemasse-",
     )
+    # Le pont foyer → env (`_activate_store_urls`) écrit dans os.environ du
+    # process. Sans ça, un test CLI lirait le vrai foyer de la machine et
+    # laisserait ses ancres magasin aux tests suivants.
+    for _var in STORE_URL_ENV_VARS.values():
+        if _var != "PANIER_LECLERC_STORE_URL":
+            monkeypatch.delenv(_var, raising=False)
 
 
 def test_select_meals_excludes_disliked_ingredients() -> None:
@@ -1279,7 +1286,9 @@ def test_drive_collect_auchan_uses_dedicated_profile(tmp_path: Path, monkeypatch
 
     monkeypatch.setattr(cli, "collect_drive_offers", fake_collect)
 
-    result = CliRunner().invoke(app, ["drive", "collect", str(shopping), "--drive", "auchan"])
+    result = CliRunner().invoke(
+        app, ["drive", "collect", str(shopping), "--drive", "auchan", "--data-dir", str(tmp_path)]
+    )
 
     assert result.exit_code == 0
     assert seen == {"profile": "courses-auchan", "site": "auchan"}

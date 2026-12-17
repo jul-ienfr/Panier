@@ -318,6 +318,60 @@ _PRODUCT_EXTRACTION_JS = r"""
     }
     return '';
   };
+  /* Auchan (drive selectionne) : cartes `article.product-thumbnail` avec un
+     prix structure (meta[itemprop=price]) et un prix au kilo dans une feuille
+     sans classe. Le titre utile = marque + description + attribut de format
+     (« AUCHAN Riz basmati pret en 11 min 500g »). Avant selection du drive,
+     ces cartes sont `outOfStock` sans prix : on n'invente rien, on passe. */
+  const auchanCards = Array.from(document.querySelectorAll('article.product-thumbnail'));
+  if (auchanCards.length) {
+    const auchanItems = [];
+    for (const node of auchanCards) {
+      const seller = node.getAttribute('data-current-seller-type') || '';
+      if (seller && seller !== 'GROCERY') continue;
+      const descNode = node.querySelector('.product-thumbnail__description');
+      if (!descNode) continue;
+      const avail = node.querySelector('meta[itemprop="availability"]');
+      if (avail && !/InStock/i.test(avail.getAttribute('content') || '')) continue;
+      const brandNode = node.querySelector('.product-thumbnail__header strong, strong');
+      const brand = brandNode ? normalizedText(brandNode) : '';
+      const attributes = Array.from(node.querySelectorAll('.product-attribute'))
+        .map((n) => normalizedText(n))
+        .filter(Boolean);
+      const title = [brand, normalizedText(descNode), ...attributes]
+        .filter(Boolean)
+        .join(' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      const metaPrice = node.querySelector('meta[itemprop="price"]');
+      const priceNode = node.querySelector('.product-price');
+      let price = metaPrice
+        ? (metaPrice.getAttribute('content') || '').replace('.', ',') + '€'
+        : '';
+      if (!price && priceNode) price = normalizedText(priceNode);
+      if (!title || !/\d/.test(price)) continue;
+      let unitPrice = '';
+      for (const leaf of node.querySelectorAll('span, div')) {
+        if (leaf.children.length) continue;
+        const t = normalizedText(leaf);
+        if (/\d/.test(t) && /€\s*\/\s*(kg|g|l|cl|ml|pi[eè]ce|unit[eé])/i.test(t)) {
+          unitPrice = t;
+          break;
+        }
+      }
+      const linkNode = node.querySelector('a[href*="/pr-"]') || node.querySelector('a[href]');
+      const promoLabel = promoLabelText(node);
+      auchanItems.push({
+        title,
+        price,
+        unitPrice,
+        url: linkNode ? linkNode.getAttribute('href') || '' : '',
+        promo: promoLabel !== '',
+        promoLabel,
+      });
+    }
+    if (auchanItems.length) return { items: auchanItems };
+  }
   const nodes = Array.from(document.querySelectorAll(
     '.liWCRS310_Product, [data-testid*=product], [class*=product], [class*=Product], article, li'
   ));
@@ -584,6 +638,41 @@ def _dedupe_offers(offers: list[StoreOffer]) -> list[StoreOffer]:
     return unique
 
 
+#: Auchan : la page du drive s'affiche mais ne selectionne rien tant qu'on n'a
+#: pas clique « Choisir ce Drive » (`button[data-store-reference]`). Sans ce
+#: clic, la recherche rend 30 cartes sur 30 en `outOfStock` avec « Afficher le
+#: prix » et aucune offre exploitable (mesure sur auchan-drive-grasse s-537).
+#: Le clic pose le magasin cote session ; on lui laisse le temps de repondre
+#: avant la premiere recherche.
+_AUCHAN_SELECT_STORE_JS = r"""
+(() => {
+  const buttons = Array.from(document.querySelectorAll('button[data-store-reference]'));
+  const target = buttons.find((n) => /choisir ce drive/i.test(n.textContent || ''))
+    || buttons.find((n) => (n.getAttribute('data-delivery-channel') || '') === 'PICK_UP');
+  if (!target) return { clicked: false };
+  target.click();
+  return { clicked: true, ref: target.getAttribute('data-store-reference') };
+})()
+"""
+AUCHAN_STORE_SELECT_WAIT_S = 5.0
+
+
+def _select_auchan_store(browser: Any, store_url: str) -> bool:
+    """Ouvre la page du drive Auchan et clique « Choisir ce Drive ».
+
+    Retourne True si le clic a ete declenche. Laisse le navigateur gerer ses
+    erreurs : l'appelant decide (nouvel essai a l'article suivant).
+    """
+    import time
+
+    browser.navigate(store_url)
+    payload = _browser_value(browser.console_eval(_AUCHAN_SELECT_STORE_JS).data)
+    clicked = bool(isinstance(payload, dict) and payload.get("clicked"))
+    if clicked:
+        time.sleep(AUCHAN_STORE_SELECT_WAIT_S)
+    return clicked
+
+
 def collect_drive_offers(
     items: list[ShoppingItem],
     drive_name: str,
@@ -594,6 +683,7 @@ def collect_drive_offers(
 ) -> list[StoreOffer]:
     """Ouvre les recherches drive puis extrait les premières offres visibles."""
     offers: list[StoreOffer] = []
+    auchan_store_ready = False
     for entry in build_drive_search_plan(items, drive_name, products, catalog):
         normalized_drive = canonical_drive_name(drive_name)
         url = drive_search_url(
@@ -612,6 +702,16 @@ def collect_drive_offers(
             if normalized_drive in _STORES_WITH_STORE_IN_SEARCH_URL
             else drive_store_url_for_profile(getattr(browser, "profile", None), drive_name)
         )
+        if store_url and normalized_drive == "auchan":
+            # Auchan : la page du drive ne selectionne rien a elle seule ; le
+            # clic « Choisir ce Drive » est fait une fois, avant la premiere
+            # recherche, et la session le conserve pour les suivantes.
+            if not auchan_store_ready:
+                try:
+                    auchan_store_ready = _select_auchan_store(browser, store_url)
+                except ManagedBrowserError:
+                    auchan_store_ready = False
+            store_url = None
         if store_url:
             try:
                 browser.navigate(store_url)
